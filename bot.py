@@ -12,6 +12,9 @@ if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 import dns_accelerator
 import os
+import time
+import re
+import gc
 import logging
 import asyncio
 import difflib
