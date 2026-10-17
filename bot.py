@@ -195,6 +195,38 @@ async def _touch_user_activity(tid: int):
     except Exception:
         pass
 
+
+async def _bg_update_media_cache(v_key: str, vid_file_id: str, cap: str):
+    try:
+        await db.media_cache.update_one(
+            {"post_id": v_key},
+            {"$set": {"file_id": vid_file_id, "type": "video", "caption": cap, "saved_at": now().isoformat()}},
+            upsert=True
+        )
+    except Exception:
+        pass
+
+
+async def _bg_update_audio_cache(video_id: str, file_id: str):
+    try:
+        await db.audio_cache.update_one(
+            {"video_id": video_id},
+            {"$set": {"file_id": file_id}}
+        )
+    except Exception:
+        pass
+
+
+async def _bg_verify_bot_user(tid: int, clean_bot: str):
+    try:
+        await db.users.update_one(
+            {"telegram_id": tid},
+            {"$addToSet": {"verified_bots": clean_bot}, "$set": {"verified": True}},
+            upsert=True
+        )
+    except Exception:
+        pass
+
 # ------------------------- reply keyboard -------------------------
 BTN_SEARCH = "🔍 بحث عن حساب"
 BTN_MON = "🔔 مراقبتي"
@@ -447,13 +479,7 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for ch in (s.get("forced_channels") or []):
                 if is_bot_target(ch):
                     clean_b = ch.strip().rstrip("/").split("/")[-1].lstrip("@").lower()
-                    asyncio.create_task(
-                        db.users.update_one(
-                            {"telegram_id": tid},
-                            {"$addToSet": {"verified_bots": clean_b}, "$set": {"verified": True}},
-                            upsert=True
-                        )
-                    )
+                    asyncio.create_task(_bg_verify_bot_user(tid, clean_b))
         except Exception:
             pass
 
@@ -731,11 +757,7 @@ async def do_download(update: Update, context: ContextTypes.DEFAULT_TYPE, url: s
             vid_file_id = sent_msg.video.file_id
             v_key = str(data.get("id") or cached_post_id)
             TELEGRAM_MEDIA_CACHE[v_key] = vid_file_id
-            asyncio.create_task(db.media_cache.update_one(
-                {"post_id": v_key},
-                {"$set": {"file_id": vid_file_id, "type": "video", "caption": cap, "saved_at": now().isoformat()}},
-                upsert=True
-            ))
+            asyncio.create_task(_bg_update_media_cache(v_key, vid_file_id, cap))
     except Exception as e:
         log.warning("send_video error: %s", e)
         if data.get("play"):
@@ -1080,10 +1102,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if sent_aud and getattr(sent_aud, "audio", None) and sent_aud.audio.file_id:
                 new_afid = sent_aud.audio.file_id
                 TELEGRAM_AUDIO_CACHE[arg] = new_afid
-                asyncio.create_task(db.audio_cache.update_one(
-                    {"video_id": arg},
-                    {"$set": {"file_id": new_afid}}
-                ))
+                asyncio.create_task(_bg_update_audio_cache(arg, new_afid))
         except Exception as e:
             log.warning("Failed to send audio file: %s", e)
             await q.message.reply_text("❌ تعذّر إرسال ملف الأغنية كملف صوتي.")
@@ -2103,16 +2122,7 @@ async def ensure_subscribed(
             if is_bot_target(ch):
                 clean_bot = ch.strip().rstrip("/").split("/")[-1].lstrip("@").lower()
                 verified_bots.add(clean_bot)
-                try:
-                    asyncio.create_task(
-                        db.users.update_one(
-                            {"telegram_id": tid},
-                            {"$addToSet": {"verified_bots": clean_bot}, "$set": {"verified": True}},
-                            upsert=True
-                        )
-                    )
-                except Exception:
-                    pass
+                asyncio.create_task(_bg_verify_bot_user(tid, clean_bot))
 
     missing = []
     for ch in chans:
