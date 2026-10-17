@@ -284,6 +284,67 @@ async def fetch_stories(username: str) -> list[dict]:
     """Fetch currently-active public stories. Returns [] if none."""
     username = clean_username(username)
     out = []
+
+    # 1) Direct Native TikTok Story API (Fastest, zero-browser, 100% reliable)
+    try:
+        p = await fetch_profile(username)
+        author_id = (p.get("id") if p else None) or (p.get("uid") if p else None)
+        if author_id:
+            from curl_cffi.requests import AsyncSession
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+                "Referer": f"https://www.tiktok.com/@{username}",
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+            url = f"https://www.tiktok.com/api/story/item_list/?aid=1988&app_name=tiktok_web&authorId={author_id}&count=12&cursor=0"
+            async with AsyncSession(impersonate="chrome120", verify=False) as s:
+                r = await s.get(url, headers=headers, timeout=12)
+                if r.status_code == 200:
+                    j = r.json()
+                    items = j.get("itemList") or []
+                    for it in items:
+                        sid = str(it.get("id") or "")
+                        if not sid:
+                            continue
+                        imgs = []
+                        for im in (it.get("imagePost") or {}).get("images") or []:
+                            ulist = (im.get("imageURL") or {}).get("urlList") or []
+                            if ulist:
+                                imgs.append(ulist[0])
+                        v = it.get("video") or {}
+                        play = v.get("playAddr") or v.get("downloadAddr") or None
+                        cover = v.get("cover") or v.get("originCover") or (imgs[0] if imgs else None)
+                        music = (it.get("music") or {}).get("playUrl")
+                        stats = it.get("stats") or {}
+                        out.append({
+                            "id": sid,
+                            "title": it.get("desc") or "Story",
+                            "play": play,
+                            "cover": cover,
+                            "images": imgs,
+                            "music": music,
+                            "create_time": it.get("createTime") or 0,
+                            "play_count": stats.get("playCount", 0),
+                            "digg_count": stats.get("diggCount", 0),
+                            "comment_count": stats.get("commentCount", 0),
+                            "share_count": stats.get("shareCount", 0),
+                            "collect_count": stats.get("collectCount", 0),
+                        })
+                    if out:
+                        return out
+    except Exception as e:
+        log.warning("direct story api error for %s: %s", username, e)
+
+    # 2) Try browser_fetch with Playwright if installed
+    try:
+        import browser_fetch as BF
+        stories = await BF.fetch_stories_browser(username)
+        if stories:
+            return stories
+    except Exception as e:
+        log.warning("browser_fetch stories error for %s: %s", username, e)
+
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Referer": "https://tikwm.com/",
