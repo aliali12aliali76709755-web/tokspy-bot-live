@@ -73,7 +73,7 @@ async def fetch_profile(username: str) -> dict | None:
     # 1) Countik public API (fast, reliable on datacenter IPs without blocking)
     try:
         from curl_cffi.requests import AsyncSession
-        async with AsyncSession(impersonate="chrome120") as s:
+        async with AsyncSession(impersonate="chrome120", verify=False) as s:
             rc = await s.get(
                 f"https://countik.com/api/exist/{username}",
                 timeout=10,
@@ -111,11 +111,11 @@ async def fetch_profile(username: str) -> dict | None:
         try:
             from curl_cffi.requests import AsyncSession
             headers = {
-                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
                 "Accept-Language": "en-US,en;q=0.9",
             }
-            async with AsyncSession(impersonate="safari15_5") as s:
+            async with AsyncSession(impersonate="chrome120", verify=False) as s:
                 r = await s.get(f"https://www.tiktok.com/@{username}", headers=headers, timeout=10)
                 if r.status_code == 200:
                     m = _RE.search(r.text)
@@ -136,7 +136,7 @@ async def fetch_profile(username: str) -> dict | None:
     if user is None or not stats or not stats.get("followerCount"):
         try:
             from curl_cffi.requests import AsyncSession
-            async with AsyncSession(impersonate="chrome120") as s:
+            async with AsyncSession(impersonate="chrome120", verify=False) as s:
                 r = await s.post(
                     "https://www.tikwm.com/api/user/info",
                     data={"unique_id": username},
@@ -292,9 +292,9 @@ async def fetch_stories(username: str) -> list[dict]:
     for host in ("https://www.tikwm.com", "https://tikwm.com"):
         try:
             from curl_cffi.requests import AsyncSession
-            async with AsyncSession(impersonate="chrome120") as s:
-                # 1) Try POST
-                r = await s.post(f"{host}/api/user/story", data={"unique_id": username}, headers=headers, timeout=12)
+            async with AsyncSession(impersonate="chrome120", verify=False) as s:
+                # 1) Try GET first
+                r = await s.get(f"{host}/api/user/story?unique_id={username}", headers=headers, timeout=10)
                 if r.status_code == 200:
                     j = r.json()
                     if j.get("code") == 0:
@@ -304,8 +304,8 @@ async def fetch_stories(username: str) -> list[dict]:
                                 out.append(m)
                         if out:
                             return out
-                # 2) Fallback to GET
-                r = await s.get(f"{host}/api/user/story?unique_id={username}", headers=headers, timeout=12)
+                # 2) Fallback to POST
+                r = await s.post(f"{host}/api/user/story", data={"unique_id": username}, headers=headers, timeout=10)
                 if r.status_code == 200:
                     j = r.json()
                     if j.get("code") == 0:
@@ -321,22 +321,30 @@ async def fetch_stories(username: str) -> list[dict]:
 
 
 async def fetch_posts(username: str, count: int = 6):
-    """Fetch latest public posts. Tries tikwm, then a headless browser.
+    """Fetch latest public posts. Tries tikwm, then fallback.
     Returns list, or None if all sources fail."""
     username = clean_username(username)
-    try:
-        from curl_cffi.requests import AsyncSession
-        async with AsyncSession(impersonate="chrome120") as s:
-            r = await s.get(f"https://www.tikwm.com/api/user/posts?unique_id={username}&count={count}&cursor=0", timeout=10)
-            if r.status_code == 200:
-                j = r.json()
-                if j.get("code") == 0:
-                    vids = [_pick_media(it) for it in j["data"].get("videos", []) if (it.get("video_id") or it.get("id"))]
-                    if vids:
-                        return vids
-    except Exception:
-        pass
-    # fallback: headless browser (free, no key, public data)
+    for host in ("https://www.tikwm.com", "https://tikwm.com"):
+        try:
+            from curl_cffi.requests import AsyncSession
+            async with AsyncSession(impersonate="chrome120", verify=False) as s:
+                r = await s.get(f"{host}/api/user/posts?unique_id={username}&count={count}&cursor=0", timeout=10)
+                if r.status_code == 200:
+                    j = r.json()
+                    if j.get("code") == 0:
+                        vids = [_pick_media(it) for it in j["data"].get("videos", []) if (it.get("video_id") or it.get("id"))]
+                        if vids:
+                            return vids
+                r_post = await s.post(f"{host}/api/user/posts", data={"unique_id": username, "count": str(count), "cursor": "0"}, timeout=10)
+                if r_post.status_code == 200:
+                    j = r_post.json()
+                    if j.get("code") == 0:
+                        vids = [_pick_media(it) for it in j["data"].get("videos", []) if (it.get("video_id") or it.get("id"))]
+                        if vids:
+                            return vids
+        except Exception:
+            pass
+    # fallback: headless browser if available
     try:
         import browser_fetch
         return await browser_fetch.fetch_posts(username, count)
@@ -364,7 +372,7 @@ async def _scrape_ssstik(url: str) -> dict | None:
     try:
         from bs4 import BeautifulSoup
         from curl_cffi.requests import AsyncSession
-        async with AsyncSession(impersonate="chrome110") as s:
+        async with AsyncSession(impersonate="chrome110", verify=False) as s:
             r_init = await s.get("https://ssstik.io/en", timeout=10)
             tt = re.search(r'data-tt="([^"]+)"', r_init.text)
             tt_val = tt.group(1) if tt else "0"
@@ -416,7 +424,7 @@ async def _scrape_tikvideo(url: str) -> dict | None:
     """Download video or photo slideshow via tikvideo.app API with high-speed direct download."""
     try:
         from bs4 import BeautifulSoup
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as cx:
+        async with httpx.AsyncClient(timeout=15, verify=False, follow_redirects=True) as cx:
             r = await cx.post(
                 "https://tikvideo.app/api/ajaxSearch",
                 data={"q": url, "lang": "en"},
@@ -503,7 +511,7 @@ async def _scrape_musicaldown(url: str) -> dict | None:
     """Download video via musicaldown.com engine."""
     try:
         from bs4 import BeautifulSoup
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as cx:
+        async with httpx.AsyncClient(timeout=15, verify=False, follow_redirects=True) as cx:
             r1 = await cx.get("https://musicaldown.com/en", headers={"User-Agent": _UA})
             soup = BeautifulSoup(r1.text, "html.parser")
             inputs = {inp.get("name"): inp.get("value", "") for inp in soup.find_all("input") if inp.get("name")}
@@ -570,24 +578,39 @@ def extract_item_struct_from_html(html: str) -> dict | None:
         try:
             raw_uni = json.loads(m_uni.group(1))
             scope = raw_uni.get("__DEFAULT_SCOPE__", {})
-            for key in ("webapp.reflow.video.detail", "webapp.video-detail"):
-                it = scope.get(key, {}).get("itemInfo", {}).get("itemStruct")
-                if it:
-                    return it
+            for key in ("webapp.video-detail", "webapp.reflow.video.detail", "webapp.user-detail"):
+                v = scope.get(key)
+                if isinstance(v, dict):
+                    it = v.get("itemInfo", {}).get("itemStruct") or v.get("itemStruct")
+                    if it:
+                        return it
             for k, val in scope.items():
                 if isinstance(val, dict):
-                    it = val.get("itemInfo", {}).get("itemStruct")
+                    it = val.get("itemInfo", {}).get("itemStruct") or val.get("itemStruct")
                     if it:
                         return it
         except Exception:
             pass
 
-    # 2. Try api-data
+    # 2. Try SIGI_STATE
+    m_sigi = re.search(r'<script id="SIGI_STATE"[^>]*>(.*?)</script>', html, re.S)
+    if m_sigi:
+        try:
+            raw_sigi = json.loads(m_sigi.group(1))
+            item_module = raw_sigi.get("ItemModule", {})
+            if item_module:
+                first_item = next(iter(item_module.values()), None)
+                if first_item:
+                    return first_item
+        except Exception:
+            pass
+
+    # 3. Try api-data
     m_api = re.search(r'<script id="api-data"[^>]*>(.*?)</script>', html, re.S)
     if m_api:
         try:
             raw_api = json.loads(m_api.group(1))
-            it = raw_api.get("videoDetail", {}).get("itemInfo", {}).get("itemStruct")
+            it = raw_api.get("videoDetail", {}).get("itemInfo", {}).get("itemStruct") or raw_api.get("itemInfo", {}).get("itemStruct")
             if it:
                 return it
         except Exception:
@@ -604,7 +627,7 @@ async def download_video(url: str) -> dict | None:
     if not url:
         return None
 
-    # Step 1: Detect if photo and resolve redirects
+    import urllib.parse
     is_photo = ("/photo/" in url.lower())
     real_url = url
     post_id = ""
@@ -617,16 +640,17 @@ async def download_video(url: str) -> dict | None:
     if m_u_init:
         author_uid = m_u_init.group(1)
 
-    mobile_headers = {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1",
+    desktop_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.tiktok.com/",
     }
     item_struct = None
     try:
         from curl_cffi.requests import AsyncSession
-        async with AsyncSession(impersonate="safari15_5") as s:
-            r = await s.get(url, headers=mobile_headers, allow_redirects=True, timeout=10)
+        async with AsyncSession(impersonate="chrome120", verify=False) as s:
+            r = await s.get(url, headers=desktop_headers, allow_redirects=True, timeout=10)
             real_url = r.url.split("?")[0]
             if "/photo/" in real_url.lower():
                 is_photo = True
@@ -638,12 +662,13 @@ async def download_video(url: str) -> dict | None:
             if m_u:
                 author_uid = m_u.group(1)
 
-            # Check if page has api-data JSON or UNIVERSAL_DATA
+            html = r.text
             if "?" in r.url or real_url != url:
-                r2 = await s.get(real_url, headers=mobile_headers, timeout=10)
-                html = r2.text
-            else:
-                html = r.text
+                try:
+                    r2 = await s.get(real_url, headers=desktop_headers, timeout=10)
+                    html = r2.text
+                except Exception:
+                    pass
 
             item_struct = extract_item_struct_from_html(html)
     except Exception as e:
@@ -652,8 +677,8 @@ async def download_video(url: str) -> dict | None:
     # Secondary redirect resolver if short URL was not resolved
     if real_url == url and ("vt.tiktok.com" in url or "vm.tiktok.com" in url or "v.tiktok.com" in url):
         try:
-            async with httpx.AsyncClient(timeout=8, follow_redirects=True) as cx:
-                r_redir = await cx.get(url, headers=mobile_headers)
+            async with httpx.AsyncClient(timeout=8, verify=False, follow_redirects=True) as cx:
+                r_redir = await cx.get(url, headers=desktop_headers)
                 real_url = str(r_redir.url).split("?")[0]
                 if "/photo/" in real_url.lower():
                     is_photo = True
@@ -668,24 +693,47 @@ async def download_video(url: str) -> dict | None:
 
     snowflake_ts = extract_snowflake_timestamp(post_id)
 
-    # Step 2: Query TikWM via curl_cffi (impersonate="chrome120") for full metadata and media
+    # Step 2: Query TikWM via curl_cffi (impersonate="chrome120", verify=False) for full metadata and media
     tikwm_meta = None
     try:
         from curl_cffi.requests import AsyncSession
-        async with AsyncSession(impersonate="chrome120") as s:
-            # Query with original url first (TikWM resolves short links via its own clean proxy network)
-            r = await s.post("https://www.tikwm.com/api/", data={"url": url, "hd": "1"}, timeout=12)
-            if r.status_code == 200:
-                j = r.json()
+        async with AsyncSession(impersonate="chrome120", verify=False) as s:
+            # 1. Try GET with original URL
+            r_get = await s.get(f"https://www.tikwm.com/api/?url={urllib.parse.quote(url, safe='')}&hd=1", timeout=10)
+            if r_get.status_code == 200:
+                j = r_get.json()
                 if j.get("code") == 0 and j.get("data"):
                     tikwm_meta = j["data"]
-            # Fallback to real_url if different and valid
+
+            # 2. Try POST with original URL
+            if not tikwm_meta:
+                r_post = await s.post("https://www.tikwm.com/api/", data={"url": url, "hd": "1"}, timeout=10)
+                if r_post.status_code == 200:
+                    j = r_post.json()
+                    if j.get("code") == 0 and j.get("data"):
+                        tikwm_meta = j["data"]
+
+            # 3. Fallback to real_url
             if not tikwm_meta and real_url and real_url != url and ("/video/" in real_url or "/photo/" in real_url):
-                r2 = await s.post("https://www.tikwm.com/api/", data={"url": real_url, "hd": "1"}, timeout=12)
-                if r2.status_code == 200:
-                    j2 = r2.json()
+                r_get2 = await s.get(f"https://www.tikwm.com/api/?url={urllib.parse.quote(real_url, safe='')}&hd=1", timeout=10)
+                if r_get2.status_code == 200:
+                    j2 = r_get2.json()
                     if j2.get("code") == 0 and j2.get("data"):
                         tikwm_meta = j2["data"]
+                if not tikwm_meta:
+                    r_post2 = await s.post("https://www.tikwm.com/api/", data={"url": real_url, "hd": "1"}, timeout=10)
+                    if r_post2.status_code == 200:
+                        j2 = r_post2.json()
+                        if j2.get("code") == 0 and j2.get("data"):
+                            tikwm_meta = j2["data"]
+
+            # 4. Fallback to non-www
+            if not tikwm_meta:
+                r_nowww = await s.get(f"https://tikwm.com/api/?url={urllib.parse.quote(real_url or url, safe='')}&hd=1", timeout=10)
+                if r_nowww.status_code == 200:
+                    j_nowww = r_nowww.json()
+                    if j_nowww.get("code") == 0 and j_nowww.get("data"):
+                        tikwm_meta = j_nowww["data"]
     except Exception as e:
         log.warning("tikwm api query error: %s", e)
 
@@ -693,11 +741,12 @@ async def download_video(url: str) -> dict | None:
     if not snowflake_ts and meta_id:
         snowflake_ts = extract_snowflake_timestamp(meta_id)
 
-    meta_views = (_to_int(tikwm_meta.get("play_count")) if tikwm_meta else 0) or (_to_int(item_struct.get("stats", {}).get("playCount", 0)) if item_struct else 0)
-    meta_likes = (_to_int(tikwm_meta.get("digg_count")) if tikwm_meta else 0) or (_to_int(item_struct.get("stats", {}).get("diggCount", 0)) if item_struct else 0)
-    meta_comments = (_to_int(tikwm_meta.get("comment_count")) if tikwm_meta else 0) or (_to_int(item_struct.get("stats", {}).get("commentCount", 0)) if item_struct else 0)
-    meta_shares = (_to_int(tikwm_meta.get("share_count")) if tikwm_meta else 0) or (_to_int(item_struct.get("stats", {}).get("shareCount", 0)) if item_struct else 0)
-    meta_saves = (_to_int(tikwm_meta.get("collect_count")) if tikwm_meta else 0) or (_to_int(item_struct.get("stats", {}).get("collectCount", 0)) if item_struct else 0)
+    item_stats = item_struct.get("stats", {}) if item_struct else {}
+    meta_views = (_to_int(tikwm_meta.get("play_count")) if tikwm_meta else 0) or _to_int(item_stats.get("playCount", 0))
+    meta_likes = (_to_int(tikwm_meta.get("digg_count")) if tikwm_meta else 0) or _to_int(item_stats.get("diggCount", 0))
+    meta_comments = (_to_int(tikwm_meta.get("comment_count")) if tikwm_meta else 0) or _to_int(item_stats.get("commentCount", 0))
+    meta_shares = (_to_int(tikwm_meta.get("share_count")) if tikwm_meta else 0) or _to_int(item_stats.get("shareCount", 0))
+    meta_saves = (_to_int(tikwm_meta.get("collect_count")) if tikwm_meta else 0) or _to_int(item_stats.get("collectCount", 0))
     meta_downloads = (_to_int(tikwm_meta.get("download_count")) if tikwm_meta else 0)
     meta_create_time = (_to_int(tikwm_meta.get("create_time")) if tikwm_meta else None) or (_to_int(item_struct.get("createTime")) if item_struct else None) or snowflake_ts
 
@@ -765,20 +814,23 @@ async def download_video(url: str) -> dict | None:
     # Step 4: Video post -> Download video file
     video_path = None
     play_url = (tikwm_meta.get("play") if tikwm_meta else None) or (tikwm_meta.get("hdplay") if tikwm_meta else None)
+    if not play_url and item_struct:
+        v_struct = item_struct.get("video", {})
+        play_url = v_struct.get("playAddr") or v_struct.get("downloadAddr")
 
-    # Try downloading video from TikWM play link
-    if play_url and "tiktokcdn" in play_url:
+    # Try downloading video from direct CDN link
+    if play_url and ("tiktokcdn" in play_url or "tiktok.com" in play_url):
         try:
             tmp_dir = tempfile.mkdtemp(prefix="tokspy_")
             tmp_file = os.path.join(tmp_dir, f"{int(time.time()*1000)}.mp4")
-            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as cx:
+            async with httpx.AsyncClient(timeout=30, verify=False, follow_redirects=True) as cx:
                 resp = await cx.get(play_url, headers={"User-Agent": _UA, "Referer": "https://www.tiktok.com/"})
                 if resp.status_code == 200 and len(resp.content) > 10000:
                     with open(tmp_file, "wb") as f:
                         f.write(resp.content)
                     video_path = tmp_file
         except Exception as e:
-            log.warning("tikwm direct video download error: %s", e)
+            log.warning("direct video download error: %s", e)
 
     # Fallback Engine A: TikVideo (direct download to disk)
     if not video_path:
@@ -806,8 +858,8 @@ async def download_video(url: str) -> dict | None:
                 meta_music = md.get("music")
                 meta_music_info = {"play": meta_music}
 
-    # Fallback Engine C: yt-dlp
-    if not video_path:
+    # Fallback Engine C: yt-dlp (only if no video binary and no play_url)
+    if not video_path and not play_url:
         try:
             import yt_dlp
             loop = asyncio.get_event_loop()

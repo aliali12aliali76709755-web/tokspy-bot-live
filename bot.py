@@ -196,11 +196,23 @@ async def _touch_user_activity(tid: int):
         pass
 
 
-async def _bg_update_media_cache(v_key: str, vid_file_id: str, cap: str):
+async def _bg_update_media_cache(v_key: str, vid_file_id: str, cap: str, stats: dict = None, uid: str = None, audio_id: str = None):
     try:
+        set_data = {
+            "file_id": vid_file_id,
+            "type": "video",
+            "caption": cap,
+            "saved_at": now().isoformat(),
+        }
+        if stats:
+            set_data["stats"] = stats
+        if uid:
+            set_data["uid"] = uid
+        if audio_id:
+            set_data["audio_id"] = audio_id
         await db.media_cache.update_one(
             {"post_id": v_key},
-            {"$set": {"file_id": vid_file_id, "type": "video", "caption": cap, "saved_at": now().isoformat()}},
+            {"$set": set_data},
             upsert=True
         )
     except Exception:
@@ -597,9 +609,30 @@ async def do_download(update: Update, context: ContextTypes.DEFAULT_TYPE, url: s
             pass
         try:
             cap_cached = (cached_doc.get("caption") if cached_doc else None) or "🎬 <b>تم تحميل الفيديو بدون علامة مائية</b>"
-            kb_cached = InlineKeyboardMarkup([
-                [InlineKeyboardButton("🎵 تنزيل الأغنية (MP3)", callback_data=f"dl_audio:{cached_post_id}")],
-            ]) if cached_post_id else None
+            cached_stats = (cached_doc.get("stats") if cached_doc else None) or {}
+            c_views = cached_stats.get("views") or 0
+            c_likes = cached_stats.get("likes") or 0
+            c_comments = cached_stats.get("comments") or 0
+            c_saves = cached_stats.get("saves") or 0
+            c_shares = cached_stats.get("shares") or 0
+            c_downloads = cached_stats.get("downloads") or 0
+            c_uid = (cached_doc.get("uid") if cached_doc else None) or ""
+            c_audio_id = (cached_doc.get("audio_id") if cached_doc else None) or cached_post_id
+
+            rows_cached = [
+                [InlineKeyboardButton(f"👁 المشاهدات: {F.fmt_num(c_views)}", callback_data="noop")],
+                [InlineKeyboardButton(f"❤️ الإعجابات: {F.fmt_num(c_likes)}", callback_data="noop")],
+                [InlineKeyboardButton(f"💬 التعليقات: {F.fmt_num(c_comments)}", callback_data="noop")],
+                [InlineKeyboardButton(f"🔖 الحفظ: {F.fmt_num(c_saves)}", callback_data="noop")],
+                [InlineKeyboardButton(f"🔗 المشاركات: {F.fmt_num(c_shares)}", callback_data="noop")],
+                [InlineKeyboardButton(f"⬇️ التنزيلات: {F.fmt_num(c_downloads)}", callback_data="noop")]
+            ]
+            if c_audio_id:
+                rows_cached.append([InlineKeyboardButton("🎵 تنزيل الأغنية (MP3)", callback_data=f"dl_audio:{c_audio_id}")])
+            if c_uid:
+                rows_cached.append([InlineKeyboardButton(f"👤 عرض حساب @{c_uid}", callback_data=f"open:{c_uid}")])
+            kb_cached = InlineKeyboardMarkup(rows_cached)
+
             await context.bot.send_video(
                 tid, video=cached_fid, caption=cap_cached, parse_mode=ParseMode.HTML, reply_markup=kb_cached
             )
@@ -757,7 +790,16 @@ async def do_download(update: Update, context: ContextTypes.DEFAULT_TYPE, url: s
             vid_file_id = sent_msg.video.file_id
             v_key = str(data.get("id") or cached_post_id)
             TELEGRAM_MEDIA_CACHE[v_key] = vid_file_id
-            asyncio.create_task(_bg_update_media_cache(v_key, vid_file_id, cap))
+            st_dict = {
+                "views": views,
+                "likes": likes,
+                "comments": comments,
+                "saves": saves,
+                "shares": shares,
+                "downloads": downloads,
+            }
+            c_aid = str(video_id) if video_id else v_key
+            asyncio.create_task(_bg_update_media_cache(v_key, vid_file_id, cap, stats=st_dict, uid=uid, audio_id=c_aid))
     except Exception as e:
         log.warning("send_video error: %s", e)
         if data.get("play"):
@@ -1538,12 +1580,28 @@ async def send_pdf_report(q, context, uid):
 # ------------------------- stories & highlights -------------------------
 async def send_stories(q, context, uid):
     tid = q.from_user.id
-    await q.message.reply_text(f"📸 جاري البحث عن ستوري @{uid}...")
+    wait = await q.message.reply_text(f"📸 جاري فحص ستوريات @{uid} بشكل مخفي...")
     stories = await tk.fetch_stories(uid)
-    if not stories:
-        return await q.message.reply_text("🚫 لا يوجد ستوري متاح لهذا الحساب حالياً.")
-    for s in stories:
-        await _send_media(context, tid, uid, s, "story")
+    try:
+        await context.bot.delete_message(tid, wait.message_id)
+    except Exception:
+        pass
+    if stories:
+        for s in stories:
+            await _send_media(context, tid, uid, s, "story")
+        return
+
+    kb_mon = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔔 تفعيل مراقبة الستوريات والمنشورات", callback_data=f"monitor:{uid}")],
+        [InlineKeyboardButton("🔙 رجوع للحساب", callback_data=f"open:{uid}")]
+    ])
+    await q.message.reply_text(
+        f"ℹ️ <b>لا توجد ستوريات نشطة حالياً لحساب @{F.esc(uid)}</b>\n\n"
+        "🔒 <b>ملاحظة:</b> الستوريات في تيك توك مؤقتة وتختفي تلقائياً بعد 24 ساعة من نشرها.\n\n"
+        "💡 <b>ميزة المراقبة التلقائية:</b> يمكنك تفعيل المراقبة بالزر أدناه، وسيقوم البوت برصد أي ستوري جديدة فور نشرها وإرسالها لك مباشرة وبشكل مخفي وسري دون علم صاحب الحساب!",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_mon
+    )
 
 
 async def send_highlights(q, context, uid):
@@ -1744,7 +1802,7 @@ async def _download_bytes(url, limit=48 * 1024 * 1024):
         return None
     try:
         from curl_cffi.requests import AsyncSession
-        async with AsyncSession(impersonate="chrome120", timeout=60) as cx:
+        async with AsyncSession(impersonate="chrome120", timeout=60, verify=False) as cx:
             r = await cx.get(url, headers={"Referer": "https://www.tiktok.com/"})
             if r.status_code == 200 and 0 < len(r.content) <= limit:
                 return r.content
@@ -1753,7 +1811,7 @@ async def _download_bytes(url, limit=48 * 1024 * 1024):
     
     # Fallback to httpx if curl_cffi fails (just in case)
     try:
-        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as cx:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True, verify=False) as cx:
             r = await cx.get(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.tiktok.com/"})
             if r.status_code == 200 and 0 < len(r.content) <= limit:
                 return r.content
@@ -1919,9 +1977,11 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
         uid = new_u
 
     # 4) Bio / Signature
-    if "signature" in last and last.get("signature") != cur.get("signature"):
-        old_bio = F.esc(last.get("signature")) or "—"
-        new_bio = F.esc(cur.get("signature")) or "—"
+    old_bio_raw = (last.get("signature") or "").strip()
+    new_bio_raw = (cur.get("signature") or "").strip()
+    if "signature" in last and old_bio_raw != new_bio_raw:
+        old_bio = F.esc(old_bio_raw) or "—"
+        new_bio = F.esc(new_bio_raw) or "—"
         alerts.append(f"📝 <b>غيّر البايو (الوصف):</b>\n<b>السابق:</b> <i>{old_bio}</i>\n<b>الجديد:</b> <i>{new_bio}</i>")
 
     # 5) Bio Link
@@ -1934,7 +1994,7 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
 
     # 6) Avatar (Profile Picture) - send alert + the actual image
     avatar_changed = False
-    if last.get("avatar") and cur.get("avatar") and _akey(last["avatar"]) != cur["avatar"]:
+    if last.get("avatar") and cur.get("avatar") and _akey(last["avatar"]) != _akey(cur["avatar"]):
         avatar_changed = True
         alerts.append("🖼 <b>قام بتغيير صورة الملف الشخصي!</b>")
 
@@ -1948,13 +2008,13 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
 
     # 9) Followers Count
     of, nf = last.get("followerCount") or 0, cur.get("followerCount") or 0
-    if of and nf != of and abs(nf - of) >= 5:
+    if of and nf != of and abs(nf - of) >= 1:
         arrow = "📈" if nf > of else "📉"
         alerts.append(f"{arrow} <b>المتابعون:</b> {nf-of:+,} (الإجمالي الآن: {F.fmt_num(nf)})")
 
     # 10) Following Count
     og, ng = last.get("followingCount") or 0, cur.get("followingCount") or 0
-    if og and ng != og and abs(ng - og) >= 5:
+    if og and ng != og and abs(ng - og) >= 1:
         alerts.append(f"➡️ <b>قائمة المتابَعين (Following):</b> {ng-og:+,} (الآن {F.fmt_num(ng)})")
 
     # Send text alert if profile changed
@@ -2591,7 +2651,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(~filters.COMMAND, router))
 
-    app.job_queue.run_repeating(monitor_job, interval=180, first=15)
+    app.job_queue.run_repeating(monitor_job, interval=45, first=10)
     app.job_queue.run_repeating(impersonation_job, interval=6 * 3600, first=300)
     app.job_queue.run_repeating(weekly_report_job, interval=7 * 24 * 3600, first=600)
 

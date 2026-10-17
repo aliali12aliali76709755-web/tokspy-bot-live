@@ -312,6 +312,25 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
+        if parsed.path == "/debug_stories":
+            qs = urllib.parse.parse_qs(parsed.query)
+            u = qs.get("u", ["tiktok"])[0]
+            async def run_sto():
+                try:
+                    s = await tk.fetch_stories(u)
+                    return {"ok": True, "count": len(s), "stories": s}
+                except Exception as e:
+                    import traceback
+                    return {"ok": False, "error": str(e), "trace": traceback.format_exc()}
+            res = asyncio.run(run_sto())
+            payload = json.dumps(res, ensure_ascii=True, default=str).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         if parsed.path == "/debug_dl":
             qs = urllib.parse.parse_qs(parsed.query)
             url = qs.get("url", ["https://vm.tiktok.com/ZN86HLRrs/"])[0]

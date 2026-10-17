@@ -143,6 +143,33 @@ async def dbg_stories(username: str):
     return {"ok": True, "count": len(s), "has_story": bool(s)}
 
 
+@debug_router.get("/download")
+async def dbg_download(url: str):
+    import time
+    t0 = time.time()
+    res = await tk.download_video(url)
+    took = round(time.time() - t0, 2)
+    if not res:
+        return {"ok": False, "took_sec": took}
+    return {
+        "ok": True,
+        "took_sec": took,
+        "id": res.get("id"),
+        "type": res.get("type"),
+        "stats": {
+            "views": res.get("views"),
+            "likes": res.get("likes"),
+            "comments": res.get("comments"),
+            "shares": res.get("shares"),
+            "saves": res.get("saves"),
+            "downloads": res.get("downloads"),
+        },
+        "has_play": bool(res.get("play")),
+        "has_video_path": bool(res.get("video_path")),
+        "images_count": len(res.get("images") or []),
+    }
+
+
 app.include_router(debug_router)
 
 app.add_middleware(
