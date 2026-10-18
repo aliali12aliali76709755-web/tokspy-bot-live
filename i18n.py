@@ -341,9 +341,13 @@ def get_start_text(lang: str, user=None) -> str:
     return f"✨ <b>{title}</b>\n\n{body}"
 
 
-def get_main_keyboard(lang: str, is_admin: bool = False) -> InlineKeyboardMarkup | None:
-    """Returns None - NO inline buttons under start message."""
-    return None
+def get_main_keyboard(lang: str, is_admin: bool = False) -> InlineKeyboardMarkup:
+    """Builds the main keyboard with ONLY the single monitor button as requested."""
+    btn_text = "👁 مراقبة حساب تيك توك" if lang == "ar" else get_msg(lang, "btn_mon")
+    kb = [
+        [InlineKeyboardButton(btn_text, callback_data="main_monitors")]
+    ]
+    return InlineKeyboardMarkup(kb)
 
 
 def get_language_selection_keyboard() -> InlineKeyboardMarkup:
