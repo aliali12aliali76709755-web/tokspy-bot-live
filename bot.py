@@ -59,8 +59,8 @@ ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-_raw_admins = os.environ.get("ADMIN_ID", "7933086359,8625825633,6641619062")
-ADMIN_IDS: set[int] = {7933086359, 8625825633, 6641619062}
+_raw_admins = os.environ.get("ADMIN_ID", "7933086359,8625825633,6641619062,8871412834")
+ADMIN_IDS: set[int] = {7933086359, 8625825633, 6641619062, 8871412834}
 for _a in str(_raw_admins).replace(";", ",").split(","):
     _a = _a.strip()
     if _a.isdigit():
