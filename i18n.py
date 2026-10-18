@@ -317,44 +317,33 @@ def get_msg(lang: str, key: str) -> str:
     return lang_dict.get(key, MESSAGES["en"].get(key, ""))
 
 
-WELCOME_MESSAGE_AR = (
-    "أهلاً بك عزيزي المستخدم في عالم تيك توك الذكي! 🤖\n"
-    "أنا [@nform_ationbot]، بوتك الأول لتجربة متكاملة وسريعة.\n"
-    "ما يمكنني تقديمه لك:!\n\n"
-    "• 📊 معلومات شاملة عن حسابات تيك توك.\n\n"
-    "• 👁️ مراقبة الحسابات بدقة عالية.\n\n"
-    "• 📥 تنزيل الفيديوهات بسرعة وبدون علامة مائية.\n"
-    "اختر ما تحتاجه من الأزرار بالأسفل للبدء فوراً! ⚡"
-)
-
-
-def get_start_text(lang: str) -> str:
+def get_start_text(lang: str, user=None) -> str:
     if lang == "ar":
-        return WELCOME_MESSAGE_AR
+        user_mention = ""
+        if user:
+            u_name = getattr(user, "username", None)
+            if u_name:
+                user_mention = f"[@{u_name}]، "
+            elif getattr(user, "first_name", None):
+                user_mention = f"[{user.first_name}]، "
+        second_line = f"{user_mention}بوتك الأول لتجربة متكاملة وسريعة."
+        return (
+            "أهلاً بك عزيزي المستخدم في عالم تيك توك الذكي! 🤖\n"
+            f"{second_line}\n"
+            "ما يمكنني تقديمه لك:!\n\n"
+            "• 📊 معلومات شاملة عن حسابات تيك توك.\n\n"
+            "• 👁️ مراقبة الحسابات بدقة عالية.\n\n"
+            "• 📥 تنزيل الفيديوهات بسرعة وبدون علامة مائية.\n"
+            "اختر ما تحتاجه من الأزرار بالأسفل للبدء فوراً! ⚡"
+        )
     title = get_msg(lang, "start_title")
     body = get_msg(lang, "start_body")
     return f"✨ <b>{title}</b>\n\n{body}"
 
 
-def get_main_keyboard(lang: str, is_admin: bool = False) -> InlineKeyboardMarkup:
-    """Builds the main interactive keyboard in the user's language."""
-    kb = [
-        [
-            InlineKeyboardButton(get_msg(lang, "btn_search"), callback_data="main_search"),
-            InlineKeyboardButton(get_msg(lang, "btn_dl"), callback_data="main_dl"),
-        ],
-        [
-            InlineKeyboardButton(get_msg(lang, "btn_mon"), callback_data="main_monitors"),
-            InlineKeyboardButton(get_msg(lang, "btn_invite"), callback_data="main_invite"),
-        ],
-        [
-            InlineKeyboardButton(get_msg(lang, "btn_support"), callback_data="main_support"),
-            InlineKeyboardButton(get_msg(lang, "btn_lang"), callback_data="set_lang"),
-        ]
-    ]
-    if is_admin:
-        kb.append([InlineKeyboardButton("🛠 لوحة تحكم الإدارة", callback_data="adm:home")])
-    return InlineKeyboardMarkup(kb)
+def get_main_keyboard(lang: str, is_admin: bool = False) -> InlineKeyboardMarkup | None:
+    """Returns None - NO inline buttons under start message."""
+    return None
 
 
 def get_language_selection_keyboard() -> InlineKeyboardMarkup:

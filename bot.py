@@ -438,7 +438,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user_lang = await get_effective_lang(context, user)
-    start_text = i18n.get_start_text(user_lang)
+    start_text = i18n.get_start_text(user_lang, user=user)
     admin_user = is_admin(tid)
     main_kb = i18n.get_main_keyboard(user_lang, is_admin=admin_user)
 
@@ -482,7 +482,7 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
             KNOWN_USERS.add(tid)
             asyncio.create_task(_save_user_background(tid, req.from_user))
         user_lang = i18n.detect_lang(getattr(req.from_user, "language_code", None))
-        start_text = i18n.get_start_text(user_lang)
+        start_text = i18n.get_start_text(user_lang, user=req.from_user)
         main_kb = i18n.get_main_keyboard(user_lang)
 
         # Auto-verify forced bots so user can use the bot immediately
@@ -1050,7 +1050,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         asyncio.create_task(_save_user_lang_bg(tid, new_lang))
         confirm_txt = i18n.get_msg(new_lang, "lang_selected")
         await q.answer(confirm_txt)
-        start_txt = i18n.get_start_text(new_lang)
+        start_txt = i18n.get_start_text(new_lang, user=q.from_user)
         kb = i18n.get_main_keyboard(new_lang, is_admin=is_admin(tid))
         try:
             return await q.message.edit_text(start_txt, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -1061,7 +1061,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return await q.message.reply_text(start_txt, reply_markup=kb)
 
     if action in ("back_home", "main_back_start"):
-        start_txt = i18n.get_start_text(user_lang)
+        start_txt = i18n.get_start_text(user_lang, user=q.from_user)
         kb = i18n.get_main_keyboard(user_lang, is_admin=is_admin(tid))
         try:
             return await q.message.edit_text(start_txt, parse_mode=ParseMode.HTML, reply_markup=kb)
