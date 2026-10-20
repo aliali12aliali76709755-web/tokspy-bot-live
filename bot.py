@@ -875,7 +875,8 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await msg.reply_text("❌ تعذّر جلب الحساب. تأكد من صحة اليوزر.")
         
         # Check active stories and existing videos right away
-        stories = await tk.fetch_stories(uid)
+        author_id = (p.get("id") if p else None) or (p.get("uid") if p else None)
+        stories = await tk.fetch_stories(uid, author_id=author_id)
         known_s = [s["id"] for s in stories] if stories else []
         try:
             curr_posts = await tk.fetch_posts(uid, 6)
@@ -2027,6 +2028,14 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
             )
         except Exception as e:
             log.warning("alert send failed: %s", e)
+            err_str = str(e).lower()
+            if "blocked" in err_str or "deactivated" in err_str or "chat not found" in err_str:
+                log.info("Auto-pruning dead monitor for user %s", chat)
+                try:
+                    await db.monitors.delete_many({"telegram_id": chat})
+                except Exception:
+                    pass
+                return
 
     # If avatar changed, send the new photo directly
     if avatar_changed and p.get("avatar"):
@@ -2044,7 +2053,8 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
 
     # --- stories: fetch & send new ones directly ---
     try:
-        stories = await tk.fetch_stories(uid)
+        author_id = (p.get("id") if p else None) or (p.get("uid") if p else None)
+        stories = await tk.fetch_stories(uid, author_id=author_id)
         known_s = m.get("known_stories")
         if known_s is not None:
             ks = set(known_s)
@@ -2093,28 +2103,34 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
     await db.monitors.update_one({"_id": m["_id"]}, {"$set": update})
 
 
+_MONITOR_RUNNING = False
+
+
 async def monitor_job(context: ContextTypes.DEFAULT_TYPE):
+    global _MONITOR_RUNNING
+    if _MONITOR_RUNNING:
+        log.info("Monitor job already running, skipping overlapping run.")
+        return
+    _MONITOR_RUNNING = True
     try:
         mons = await db.monitors.find({}).to_list(10000)
         if not mons:
             return
-        sem = asyncio.Semaphore(5)  # Concurrency limit tuned for low CPU & stable network on cloud containers
+        sem = asyncio.Semaphore(5)
 
         async def worker(m):
             async with sem:
                 try:
-                    await asyncio.wait_for(_process_single_monitor(context, m), timeout=45.0)
+                    await asyncio.wait_for(_process_single_monitor(context, m), timeout=25.0)
                 except Exception as e:
                     log.warning("monitor job worker error for %s: %s", m.get("uniqueId"), e)
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.05)
 
-        # Detached background execution ensures job runner never hangs
-        async def _run_all():
-            await asyncio.gather(*(worker(m) for m in mons), return_exceptions=True)
-
-        asyncio.create_task(_run_all())
+        await asyncio.gather(*(worker(m) for m in mons), return_exceptions=True)
     except Exception as e:
         log.warning("monitor job error: %s", e)
+    finally:
+        _MONITOR_RUNNING = False
 
 
 # ------------------------- settings & forced subscription -------------------------
@@ -2651,7 +2667,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(~filters.COMMAND, router))
 
-    app.job_queue.run_repeating(monitor_job, interval=45, first=10)
+    app.job_queue.run_repeating(monitor_job, interval=60, first=10)
     app.job_queue.run_repeating(impersonation_job, interval=6 * 3600, first=300)
     app.job_queue.run_repeating(weekly_report_job, interval=7 * 24 * 3600, first=600)
 

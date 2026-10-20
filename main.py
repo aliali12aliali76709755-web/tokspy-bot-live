@@ -61,12 +61,16 @@ class BufferHandler(logging.Handler):
     def emit(self, record):
         try:
             msg = self.format(record)
+            msg = re.sub(r'bot\d+:[A-Za-z0-9_-]+', 'bot[REDACTED]', msg)
+            msg = re.sub(r'mongodb(?:\+srv)?://[^@]+@', 'mongodb://[REDACTED]@', msg)
             LOG_BUFFER.append(msg)
         except Exception:
             pass
 
 root_logger = logging.getLogger()
 root_logger.setLevel(logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 buf_handler = BufferHandler()
 fmt = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 buf_handler.setFormatter(fmt)
@@ -179,9 +183,21 @@ class HealthHandler(BaseHTTPRequestHandler):
 
     def _handle_get(self):
         parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        admin_pwd = os.environ.get("ADMIN_PASSWORD", "")
+        req_key = qs.get("key", [""])[0]
+        is_auth = bool(admin_pwd and req_key == admin_pwd)
+
+        # Protect internal endpoints against data leaks
+        if parsed.path in ("/logs", "/wisp_renew", "/debug_universal", "/debug_profile", "/debug_stories", "/debug_dl", "/stats", "/api/stats"):
+            if not is_auth:
+                self.send_response(403)
+                self.send_header('Content-type', 'text/plain; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(b"403 Forbidden: Access Denied.")
+                return
 
         if parsed.path == "/click":
-            qs = urllib.parse.parse_qs(parsed.query)
             ref = qs.get("ref", ["direct"])[0]
             VISIT_QUEUE.put({"ref": ref, "click": True})
             self.send_response(204)
