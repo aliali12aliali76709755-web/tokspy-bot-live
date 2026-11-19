@@ -38,7 +38,7 @@ from telegram import (
 )
 from telegram.constants import ParseMode
 from telegram.request import HTTPXRequest
-from telegram.error import RetryAfter, TimedOut, NetworkError
+from telegram.error import RetryAfter, TimedOut, NetworkError, Conflict
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -58,9 +58,9 @@ import i18n
 ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-_raw_admins = os.environ.get("ADMIN_ID", "7933086359,8625825633,6641619062")
-ADMIN_IDS: set[int] = {7933086359, 8625825633, 6641619062}
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+_raw_admins = os.environ.get("ADMIN_ID", "7933086359,8625825633,6641619062,8871412834")
+ADMIN_IDS: set[int] = {7933086359, 8625825633, 6641619062, 8871412834}
 for _a in str(_raw_admins).replace(";", ",").split(","):
     _a = _a.strip()
     if _a.isdigit():
@@ -83,18 +83,25 @@ import certifi
 client = None
 db = None
 
-def init_db():
+def init_db(force: bool = False, custom_db_name: str = None):
     global client, db
-    if client is None:
+    if client is None or force:
+        try:
+            if client:
+                client.close()
+        except Exception:
+            pass
         client = AsyncIOMotorClient(
             os.environ["MONGO_URL"],
             tlsCAFile=certifi.where(),
+            tlsAllowInvalidCertificates=True,
             maxPoolSize=15,
             minPoolSize=1,
             maxIdleTimeMS=45000,
             serverSelectionTimeoutMS=5000,
         )
-        db = client[os.environ["DB_NAME"]]
+        target_db = custom_db_name or os.environ.get("DB_NAME", "tokspy_db")
+        db = client[target_db]
     return db
 
 try:
@@ -438,7 +445,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user_lang = await get_effective_lang(context, user)
-    start_text = i18n.get_start_text(user_lang)
+    start_text = i18n.get_start_text(user_lang, user=user)
     admin_user = is_admin(tid)
     main_kb = i18n.get_main_keyboard(user_lang, is_admin=admin_user)
 
@@ -482,7 +489,7 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
             KNOWN_USERS.add(tid)
             asyncio.create_task(_save_user_background(tid, req.from_user))
         user_lang = i18n.detect_lang(getattr(req.from_user, "language_code", None))
-        start_text = i18n.get_start_text(user_lang)
+        start_text = i18n.get_start_text(user_lang, user=req.from_user)
         main_kb = i18n.get_main_keyboard(user_lang)
 
         # Auto-verify forced bots so user can use the bot immediately
@@ -519,6 +526,8 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_subscribed(update, context):
+        return
     user = update.effective_user
     user_lang = await get_effective_lang(context, user)
     txt = i18n.get_msg(user_lang, "support_text")
@@ -542,6 +551,8 @@ async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_subscribed(update, context):
+        return
     user = update.effective_user
     user_lang = await get_effective_lang(context, user)
     txt = i18n.get_msg(user_lang, "choose_lang")
@@ -846,6 +857,10 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
     
     st = context.user_data.get("await")
+    if is_admin(tid):
+        import factory.factory_bot as fb
+        if tid in fb.USER_STATES:
+            return await fb.message_router(update, context)
     if st == "broadcast" and is_admin(tid):
         context.user_data.pop("await", None)
         return await _do_broadcast(update, context)
@@ -855,6 +870,12 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if st == "grant" and is_admin(tid):
         context.user_data.pop("await", None)
         return await _do_grant(update, context, text)
+
+    # Enforce forced subscription immediately for non-admins before any user actions
+    if not is_admin(tid):
+        if not await ensure_subscribed(update, context):
+            return
+
     if st == "add_monitor":
         context.user_data.pop("await", None)
         uid = tk.clean_username(text)
@@ -875,7 +896,8 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await msg.reply_text("❌ تعذّر جلب الحساب. تأكد من صحة اليوزر.")
         
         # Check active stories and existing videos right away
-        stories = await tk.fetch_stories(uid)
+        author_id = (p.get("id") if p else None) or (p.get("uid") if p else None)
+        stories = await tk.fetch_stories(uid, author_id=author_id)
         known_s = [s["id"] for s in stories] if stories else []
         try:
             curr_posts = await tk.fetch_posts(uid, 6)
@@ -883,14 +905,24 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             known_v = []
 
-        await db.monitors.insert_one({
-            "telegram_id": tid,
-            "uniqueId": uid,
-            "created_at": now().isoformat(),
-            "last": _track(p),
-            "known_stories": known_s,
-            "known_videos": known_v,
-        })
+        cur_track = _track(p)
+        init_vc = cur_track.get("videoCount") or 0
+        await db.monitors.update_one(
+            {"telegram_id": tid, "uniqueId": uid},
+            {
+                "$setOnInsert": {
+                    "telegram_id": tid,
+                    "uniqueId": uid,
+                    "created_at": now().isoformat(),
+                    "last": cur_track,
+                    "max_video_count": init_vc,
+                    "pending_drop_count": 0,
+                    "known_stories": known_s,
+                    "known_videos": known_v,
+                }
+            },
+            upsert=True
+        )
         await msg.reply_text(
             f"✅ بدأت مراقبة @{uid} ({count + 1}/{MAX_MONITORS}).\n\n"
             "سأنبّهك فوراً عند:\n"
@@ -976,6 +1008,8 @@ async def show_notice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ------------------------- Free Service Info -------------------------
 async def show_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_subscribed(update, context):
+        return
     txt = (
         "🎉 <b>البوت مجاني بالكامل 100%!</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -1029,6 +1063,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tid = q.from_user.id
     asyncio.create_task(_touch_user_activity(tid))
     data = q.data or ""
+    if data.startswith("factory:"):
+        import factory.factory_bot as fb
+        return await fb.callback_router(update, context)
+
     action, _, arg = data.partition(":")
 
     user_lang = await get_effective_lang(context, q.from_user)
@@ -1050,7 +1088,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         asyncio.create_task(_save_user_lang_bg(tid, new_lang))
         confirm_txt = i18n.get_msg(new_lang, "lang_selected")
         await q.answer(confirm_txt)
-        start_txt = i18n.get_start_text(new_lang)
+        start_txt = i18n.get_start_text(new_lang, user=q.from_user)
         kb = i18n.get_main_keyboard(new_lang, is_admin=is_admin(tid))
         try:
             return await q.message.edit_text(start_txt, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -1061,7 +1099,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return await q.message.reply_text(start_txt, reply_markup=kb)
 
     if action in ("back_home", "main_back_start"):
-        start_txt = i18n.get_start_text(user_lang)
+        start_txt = i18n.get_start_text(user_lang, user=q.from_user)
         kb = i18n.get_main_keyboard(user_lang, is_admin=is_admin(tid))
         try:
             return await q.message.edit_text(start_txt, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -1193,10 +1231,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "adm":
         if not is_admin(tid):
             return
-        if arg == "home":
-            return await q.message.reply_text(await admin_stats_text(), parse_mode=ParseMode.HTML, reply_markup=admin_kb())
-        if arg == "stats":
-            return await q.message.reply_text(await admin_stats_text(), parse_mode=ParseMode.HTML, reply_markup=admin_kb())
+        if arg in ("home", "stats"):
+            txt = await admin_stats_text()
+            kb = admin_kb()
+            try:
+                return await q.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                return await q.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
         if arg == "broadcast":
             context.user_data["await"] = "broadcast"
             return await q.message.reply_text("📢 أرسل نص الإذاعة الآن (سيُرسل لكل المستخدمين):")
@@ -1342,14 +1383,24 @@ async def add_monitor(q, tid, uid, context=None):
     except Exception:
         known_v = []
 
-    await db.monitors.insert_one({
-        "telegram_id": tid,
-        "uniqueId": uid,
-        "created_at": now().isoformat(),
-        "last": _track(p),
-        "known_stories": known_s,
-        "known_videos": known_v,
-    })
+    cur_track = _track(p)
+    init_vc = cur_track.get("videoCount") or 0
+    await db.monitors.update_one(
+        {"telegram_id": tid, "uniqueId": uid},
+        {
+            "$setOnInsert": {
+                "telegram_id": tid,
+                "uniqueId": uid,
+                "created_at": now().isoformat(),
+                "last": cur_track,
+                "max_video_count": init_vc,
+                "pending_drop_count": 0,
+                "known_stories": known_s,
+                "known_videos": known_v,
+            }
+        },
+        upsert=True
+    )
     await q.message.reply_text(
         f"✅ بدأت مراقبة @{uid} ({count + 1}/{MAX_MONITORS}).\n\n"
         "سأنبّهك فوراً عند:\n"
@@ -1667,6 +1718,8 @@ async def impersonation_scan(q, context, uid):
 
 # ------------------------- invite / referral -------------------------
 async def show_invite(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_subscribed(update, context):
+        return
     tid = update.effective_user.id
     u = await get_user(tid)
     me = await context.bot.get_me()
@@ -1688,6 +1741,8 @@ async def show_invite(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ------------------------- agency dashboard -------------------------
 async def agency_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_subscribed(update, context):
+        return
     tid = update.effective_user.id
     clients = await db.agency.find({"telegram_id": tid}).to_list(AGENCY_MAX)
     lines = [
@@ -1709,6 +1764,8 @@ async def agency_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def agency_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_subscribed(update, context):
+        return
     tid = update.effective_user.id
     parts = (update.message.text or "").split()
     if len(parts) < 2:
@@ -1960,10 +2017,33 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
     chat = m["telegram_id"]
     update = {"last": cur}
 
-    # 1) Deleted videos
+    # Protect against empty/glitched stats from upstream APIs
     ov, nv = last.get("videoCount") or 0, cur.get("videoCount") or 0
-    if nv < ov and ov:
-        alerts.append(f"🗑 <b>قام بحذف {ov-nv} فيديو من الحساب!</b>")
+    if nv == 0 and ov > 0:
+        # Upstream API returned 0 or missing stats; ignore glitch and do not alert
+        nv = ov
+        cur["videoCount"] = ov
+
+    # Max historical video count to prevent flap loops (e.g. 26 <-> 27)
+    max_v = max(m.get("max_video_count") or 0, ov)
+
+    # 1) Deleted videos (Anti-flap confirmation across checks)
+    drop_count = ov - nv
+    pending_drop = m.get("pending_drop_count") or 0
+    if drop_count > 0:
+        # Require confirmation: if this is the first time we see a drop, don't alert immediately.
+        # Record it as pending_drop. If the next check still shows the drop, then confirm and alert!
+        if pending_drop == drop_count:
+            # Confirmed drop across consecutive checks!
+            alerts.append(f"🗑 <b>قام بحذف {drop_count} فيديو من الحساب!</b>")
+            update["pending_drop_count"] = 0
+            update["max_video_count"] = nv
+        else:
+            # First time seeing this drop, wait for next cycle to confirm it's not a CDN bounce
+            update["pending_drop_count"] = drop_count
+            cur["videoCount"] = ov  # Do not drop last.videoCount yet
+    else:
+        update["pending_drop_count"] = 0
 
     # 2) Nickname / Display Name
     if last.get("nickname") and cur.get("nickname") and last["nickname"] != cur["nickname"]:
@@ -2006,16 +2086,25 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
     if last.get("verified") is not None and last.get("verified") != cur.get("verified"):
         alerts.append("✔️ <b>أصبح الحساب موثّقاً رسمياً!</b>" if cur.get("verified") else "❌ <b>تمت إزالة علامة التوثيق.</b>")
 
-    # 9) Followers Count
+    # 9) Followers Count (Anti-spam threshold)
     of, nf = last.get("followerCount") or 0, cur.get("followerCount") or 0
-    if of and nf != of and abs(nf - of) >= 1:
-        arrow = "📈" if nf > of else "📉"
-        alerts.append(f"{arrow} <b>المتابعون:</b> {nf-of:+,} (الإجمالي الآن: {F.fmt_num(nf)})")
+    if of and nf and nf != of:
+        diff_f = abs(nf - of)
+        threshold_f = max(5, int(of * 0.005)) if of >= 500 else 3
+        if diff_f >= threshold_f:
+            arrow = "📈" if nf > of else "📉"
+            alerts.append(f"{arrow} <b>المتابعون:</b> {nf-of:+,} (الإجمالي الآن: {F.fmt_num(nf)})")
+        else:
+            cur["followerCount"] = of  # Keep previous count so small changes accumulate
 
-    # 10) Following Count
+    # 10) Following Count (Anti-spam threshold)
     og, ng = last.get("followingCount") or 0, cur.get("followingCount") or 0
-    if og and ng != og and abs(ng - og) >= 1:
-        alerts.append(f"➡️ <b>قائمة المتابَعين (Following):</b> {ng-og:+,} (الآن {F.fmt_num(ng)})")
+    if og and ng and ng != og:
+        diff_g = abs(ng - og)
+        if diff_g >= 3:
+            alerts.append(f"➡️ <b>قائمة المتابَعين (Following):</b> {ng-og:+,} (الآن {F.fmt_num(ng)})")
+        else:
+            cur["followingCount"] = og  # Keep previous count until threshold
 
     # Send text alert if profile changed
     if alerts:
@@ -2027,6 +2116,14 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
             )
         except Exception as e:
             log.warning("alert send failed: %s", e)
+            err_str = str(e).lower()
+            if "blocked" in err_str or "deactivated" in err_str or "chat not found" in err_str:
+                log.info("Auto-pruning dead monitor for user %s", chat)
+                try:
+                    await db.monitors.delete_many({"telegram_id": chat})
+                except Exception:
+                    pass
+                return
 
     # If avatar changed, send the new photo directly
     if avatar_changed and p.get("avatar"):
@@ -2044,7 +2141,8 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
 
     # --- stories: fetch & send new ones directly ---
     try:
-        stories = await tk.fetch_stories(uid)
+        author_id = (p.get("id") if p else None) or (p.get("uid") if p else None)
+        stories = await tk.fetch_stories(uid, author_id=author_id)
         known_s = m.get("known_stories")
         if known_s is not None:
             ks = set(known_s)
@@ -2052,34 +2150,31 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
             for s in new_stories:
                 await _send_media(context, chat, uid, s, "story")
         else:
-            for s in stories:
-                await _send_media(context, chat, uid, s, "story")
+            # First run: initialize known_stories only; do not send old stories
+            new_stories = []
         update["known_stories"] = list(dict.fromkeys((known_s or []) + [s["id"] for s in stories]))[-60:]
     except Exception as e:
         log.warning("story handling failed: %s", e)
 
-    # --- posts: fetch & send new ones directly ONLY IF nv > ov ---
-    if nv > ov:
+    # --- posts: fetch & send new ones directly ONLY IF nv > max_v ---
+    if nv > max_v and max_v > 0:
+        new_cnt = nv - max_v
         try:
             posts = await tk.fetch_posts(uid, 6)
             known_v = m.get("known_videos") or []
             kv = set(known_v)
-            if not kv and posts:
-                diff = max(1, min(len(posts), nv - ov))
-                new_posts = [pp for pp in posts[:diff] if pp.get("id")]
-            else:
-                new_posts = [pp for pp in (posts or []) if pp.get("id") and pp["id"] not in kv]
+            new_posts = [pp for pp in (posts or []) if pp.get("id") and pp["id"] not in kv]
             if new_posts:
                 for pp in reversed(new_posts):  # oldest first
                     await _send_media(context, chat, uid, pp, "post")
             else:
-                # Video count increased but posts scraper didn't return list immediately
+                # Video count genuinely increased
                 await context.bot.send_message(
                     chat,
                     f"🎬 <b>تنبيه مراقبة: منشور جديد!</b>\n"
                     f"👤 <b>الحساب:</b> @{F.esc(uid)}\n"
                     f"━━━━━━━━━━━━━━━━━━\n"
-                    f"قام بنشر <b>{nv - ov}</b> فيديو جديد للتو! 🚀\n"
+                    f"قام بنشر <b>{new_cnt}</b> فيديو جديد للتو! 🚀\n"
                     f"يمكنك فتح الحساب مباشرة لمشاهدته أو إرسال رابطه لتحميله بدون علامة مائية.",
                     parse_mode=ParseMode.HTML,
                 )
@@ -2087,34 +2182,43 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
                 update["known_videos"] = list(dict.fromkeys(known_v + [pp["id"] for pp in posts if pp.get("id")]))[-80:]
         except Exception as e:
             log.warning("posts handling failed: %s", e)
+        update["max_video_count"] = nv
+    elif m.get("max_video_count") is None:
+        update["max_video_count"] = max(ov, nv)
     elif m.get("known_videos") is None:
         update["known_videos"] = []
 
     await db.monitors.update_one({"_id": m["_id"]}, {"$set": update})
 
 
+_MONITOR_RUNNING = False
+
+
 async def monitor_job(context: ContextTypes.DEFAULT_TYPE):
+    global _MONITOR_RUNNING
+    if _MONITOR_RUNNING:
+        log.info("Monitor job already running, skipping overlapping run.")
+        return
+    _MONITOR_RUNNING = True
     try:
         mons = await db.monitors.find({}).to_list(10000)
         if not mons:
             return
-        sem = asyncio.Semaphore(5)  # Concurrency limit tuned for low CPU & stable network on cloud containers
+        sem = asyncio.Semaphore(5)
 
         async def worker(m):
             async with sem:
                 try:
-                    await asyncio.wait_for(_process_single_monitor(context, m), timeout=45.0)
+                    await asyncio.wait_for(_process_single_monitor(context, m), timeout=25.0)
                 except Exception as e:
                     log.warning("monitor job worker error for %s: %s", m.get("uniqueId"), e)
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.05)
 
-        # Detached background execution ensures job runner never hangs
-        async def _run_all():
-            await asyncio.gather(*(worker(m) for m in mons), return_exceptions=True)
-
-        asyncio.create_task(_run_all())
+        await asyncio.gather(*(worker(m) for m in mons), return_exceptions=True)
     except Exception as e:
         log.warning("monitor job error: %s", e)
+    finally:
+        _MONITOR_RUNNING = False
 
 
 # ------------------------- settings & forced subscription -------------------------
@@ -2155,14 +2259,14 @@ async def ensure_subscribed(
         return True
 
     t_now = time.time()
-    # Fast path: in-memory TTL cache (skip Telegram API get_chat_member and DB queries for 15 minutes)
+    # Micro-cache (10 seconds only) to prevent Telegram flood limits during rapid double-clicks, while preventing users from leaving and using the bot
     if not is_checksub and _SUB_CACHE.get(tid, 0.0) > t_now:
         return True
 
     s = await get_settings()
     chans = s.get("forced_channels") or []
     if not chans:
-        _SUB_CACHE[tid] = t_now + 900
+        _SUB_CACHE[tid] = t_now + 10
         return True
 
     # Retrieve or initialize verified bots for this user
@@ -2193,13 +2297,16 @@ async def ensure_subscribed(
         else:
             try:
                 mem = await context.bot.get_chat_member(ch, tid)
-                if mem.status in ("left", "kicked"):
+                # Strict check: User MUST be creator, administrator, or active member.
+                # If they left, got kicked, or are not a member, immediately block!
+                if mem.status not in ("creator", "administrator", "member"):
                     missing.append((ch, "channel", clean_ch))
-            except Exception:
+            except Exception as e_mem:
+                log.warning("get_chat_member error for chat %s, user %s: %s", ch, tid, e_mem)
                 missing.append((ch, "channel", clean_ch))
 
     if not missing:
-        _SUB_CACHE[tid] = t_now + 900
+        _SUB_CACHE[tid] = t_now + 10  # Only valid for 10 seconds before re-verifying
         return True
 
     kb = []
@@ -2255,6 +2362,7 @@ def admin_kb() -> InlineKeyboardMarkup:
          InlineKeyboardButton("📢 إذاعة جماعية", callback_data="adm:broadcast")],
         [InlineKeyboardButton("🔒 الاشتراك الإجباري", callback_data="adm:forced"),
          InlineKeyboardButton("🔄 تحديث اللوحة", callback_data="adm:home")],
+        [InlineKeyboardButton("🏭 مصنع البوتات (إنشاء وإدارة النسخ)", callback_data="factory:dashboard")],
         [InlineKeyboardButton("🔙 العودة للرئيسية", callback_data="back_home")]
     ])
 
@@ -2461,6 +2569,14 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def factory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    tid = update.effective_user.id
+    if not is_admin(tid):
+        return
+    import factory.factory_bot as fb
+    return await fb.start_handler(update, context)
+
+
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tid = update.effective_user.id
     if not is_admin(tid):
@@ -2563,6 +2679,9 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
         await asyncio.sleep(err.retry_after)
     elif isinstance(err, (TimedOut, NetworkError)):
         log.warning("Telegram network glitch: %s", err)
+    elif isinstance(err, Conflict):
+        log.warning("Telegram polling conflict (temporary drain delay): %s. Pausing 10s...", err)
+        await asyncio.sleep(10)
     else:
         log.error("Unhandled exception: %s", err, exc_info=err)
 
@@ -2584,7 +2703,7 @@ async def _post_init(app: Application):
     try:
         await asyncio.gather(
             db.users.create_index("telegram_id", unique=True, background=True),
-            db.monitors.create_index([("telegram_id", 1), ("uniqueId", 1)], background=True),
+            db.monitors.create_index([("telegram_id", 1), ("uniqueId", 1)], unique=True, background=True),
             db.monitors.create_index("uniqueId", background=True),
             db.snapshots.create_index([("uniqueId", 1), ("ts", -1)], background=True),
             db.audio_cache.create_index("video_id", unique=True, background=True),
@@ -2615,10 +2734,29 @@ async def _post_init(app: Application):
         log.warning("Menu / commands registration notice: %s", e)
 
 
-def main():
+def main(token: str = None, db_name: str = None):
+    global BOT_TOKEN
+    if token:
+        BOT_TOKEN = token
+        os.environ["BOT_TOKEN"] = token
+    if db_name:
+        os.environ["DB_NAME"] = db_name
+
+    instance_log = os.environ.get("INSTANCE_LOG_FILE")
+    if instance_log:
+        try:
+            from logging.handlers import RotatingFileHandler
+            os.makedirs(os.path.dirname(instance_log), exist_ok=True)
+            rf_h = RotatingFileHandler(instance_log, maxBytes=3 * 1024 * 1024, backupCount=2, encoding="utf-8")
+            rf_h.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+            logging.getLogger().addHandler(rf_h)
+            log.info("Attached per-instance file logger: %s", instance_log)
+        except Exception as e_log:
+            log.warning("Could not set up instance log file: %s", e_log)
+
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    init_db()
+    init_db(force=True, custom_db_name=db_name)
     httpx_req = HTTPXRequest(
         connection_pool_size=30,
         pool_timeout=15.0,
@@ -2626,17 +2764,29 @@ def main():
         read_timeout=30.0,
         write_timeout=15.0,
         http_version="1.1",
+        httpx_kwargs={"verify": False},
+    )
+    get_updates_req = HTTPXRequest(
+        connection_pool_size=4,
+        pool_timeout=15.0,
+        connect_timeout=15.0,
+        read_timeout=45.0,
+        write_timeout=15.0,
+        http_version="1.1",
+        httpx_kwargs={"verify": False},
     )
     app: Application = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
         .request(httpx_req)
+        .get_updates_request(get_updates_req)
         .concurrent_updates(256)
         .post_init(_post_init)
         .build()
     )
     app.add_error_handler(global_error_handler)
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("factory", factory_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("panel", admin_cmd))
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
@@ -2651,7 +2801,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(~filters.COMMAND, router))
 
-    app.job_queue.run_repeating(monitor_job, interval=45, first=10)
+    app.job_queue.run_repeating(monitor_job, interval=180, first=10)
     app.job_queue.run_repeating(impersonation_job, interval=6 * 3600, first=300)
     app.job_queue.run_repeating(weekly_report_job, interval=7 * 24 * 3600, first=600)
 
@@ -2659,6 +2809,8 @@ def main():
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=False,
+        timeout=20,
+        poll_interval=1.0,
         bootstrap_retries=-1,
         stop_signals=None,
         close_loop=False

@@ -400,6 +400,25 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
+        if parsed.path == "/factory/stats":
+            try:
+                from factory.database_manager import sync_get_all_bots
+                from factory.monitoring import get_server_metrics
+                bots = sync_get_all_bots()
+                for b in bots:
+                    b["_id"] = str(b.get("_id"))
+                    b.pop("encrypted_token", None)
+                metrics = get_server_metrics()
+                payload = json.dumps({"ok": True, "bots_count": len(bots), "metrics": metrics, "bots": bots}, default=str).encode("utf-8")
+            except Exception as e:
+                payload = json.dumps({"ok": False, "error": str(e)}).encode("utf-8")
+            self.send_response(200)
+            self.send_header('Content-type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         if parsed.path in ("/favicon.ico", "/robots.txt", "/apple-touch-icon.png", "/healthz", "/health"):
             self.send_response(204)
             self.end_headers()
@@ -474,8 +493,99 @@ def wisp_auto_renew():
             root_logger.warning("WispByte auto-renew notice: %s", e)
         time.sleep(3600)
 
+def watchdog_worker():
+    """Background thread running periodic watchdog health checks for child bots."""
+    time.sleep(15)
+    root_logger.info("Watchdog worker active (interval 30s)...")
+    while True:
+        try:
+            from factory.runtime_manager import watchdog_cycle
+            recovered = watchdog_cycle()
+            if recovered:
+                root_logger.info("Watchdog auto-recovered child bot(s): %s", recovered)
+        except Exception as e:
+            root_logger.warning("Watchdog worker cycle notice: %s", e)
+        time.sleep(30)
+
+
+def run_factory_supervised():
+    """Supervisor thread to auto-restore child bots and run the Factory Bot."""
+    from factory.runtime_manager import restore_active_instances
+    from factory.config import FACTORY_BOT_TOKEN
+    import factory.factory_bot as fb
+
+    # 1. Auto-restore any registered active bot instances on server boot
+    try:
+        restored = restore_active_instances()
+        root_logger.info("Server startup: Auto-restored %s child bot instance(s).", restored)
+    except Exception as e:
+        root_logger.error("Error during restore_active_instances: %s", e)
+
+    # 2. Run the Factory Bot loop
+    if not FACTORY_BOT_TOKEN:
+        root_logger.critical("No FACTORY_BOT_TOKEN or BOT_TOKEN configured! Falling back to master bot.")
+        run_bot_supervised()
+        return
+
+    # Clear webhook if needed
+    try:
+        from factory.token_manager import clear_bot_webhook
+        asyncio.run(clear_bot_webhook(FACTORY_BOT_TOKEN))
+    except Exception as e:
+        root_logger.warning("Could not clear factory webhook: %s", e)
+
+    while True:
+        try:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            root_logger.info("Starting Telegram Bot Factory (PID %s)...", os.getpid())
+            from telegram import Update
+            app = fb.create_factory_application(FACTORY_BOT_TOKEN)
+            app.run_polling(
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False,
+                timeout=20,
+                poll_interval=1.0,
+                bootstrap_retries=-1,
+                stop_signals=None,
+                close_loop=False
+            )
+        except KeyboardInterrupt:
+            root_logger.info("Factory bot stopped by user.")
+            break
+        except SystemExit as e:
+            root_logger.warning("Factory bot received SystemExit (%s). Auto-restarting in 10s...", e)
+            time.sleep(10)
+        except Exception as e:
+            root_logger.critical("Factory bot crashed: %s. Auto-recovering in 10s...", e, exc_info=True)
+            time.sleep(10)
+        except BaseException as e:
+            root_logger.critical("Factory bot unhandled base exception: %s. Auto-recovering in 10s...", e, exc_info=True)
+            time.sleep(10)
+
+
+def cleanup_on_exit():
+    try:
+        from factory.runtime_manager import stop_all_instances
+        root_logger.info("Shutdown signal received: terminating all child instances...")
+        stop_all_instances()
+    except Exception:
+        pass
+
+
+import atexit
+atexit.register(cleanup_on_exit)
+
+
 def run_bot_supervised():
-    """Supervisor thread to auto-restart the bot immediately if it ever crashes."""
+    """Supervisor thread to auto-restart the bot immediately if it ever crashes, while managing child instances."""
+    try:
+        from factory.runtime_manager import restore_active_instances
+        restored = restore_active_instances()
+        root_logger.info("Server startup: Auto-restored %s child bot instance(s).", restored)
+    except Exception as e:
+        root_logger.error("Error during restore_active_instances: %s", e)
+
     while True:
         try:
             root_logger.info("Starting bot application (supervised)...")
@@ -495,6 +605,7 @@ def run_bot_supervised():
             root_logger.critical("Bot unhandled base exception: %s. Auto-recovering in 3 seconds...", e, exc_info=True)
             time.sleep(3)
 
+
 if __name__ == "__main__":
     t_flush = threading.Thread(target=visitor_flush_worker, daemon=True)
     t_flush.start()
@@ -508,4 +619,10 @@ if __name__ == "__main__":
     t_renew = threading.Thread(target=wisp_auto_renew, daemon=True)
     t_renew.start()
 
-    run_bot_supervised()
+    t_watchdog = threading.Thread(target=watchdog_worker, daemon=True)
+    t_watchdog.start()
+
+    if os.environ.get("FACTORY_MODE", "false").lower() == "standalone":
+        run_factory_supervised()
+    else:
+        run_bot_supervised()

@@ -96,7 +96,7 @@ def _norm(it: dict) -> dict:
     return {
         "id": str(it.get("id") or ""),
         "title": it.get("desc") or "",
-        "play": None,  # no-watermark URL fetched separately via tikwm download
+        "play": video.get("playAddr") or video.get("downloadAddr") or None,
         "cover": video.get("cover") or video.get("originCover"),
         "images": images,
         "music": music.get("playUrl"),
@@ -216,3 +216,57 @@ async def fetch_posts(username: str, count: int = 6):
                     await ctx.close()
                 except Exception:
                     pass
+
+
+async def fetch_stories_browser(username: str) -> list[dict]:
+    """Fetch active public TikTok stories using headless Chromium.
+    Intercepts the native api/story/item_list XHR issued by TikTok."""
+    username = (username or "").lstrip("@").strip()
+    if not username:
+        return []
+    async with _lock:
+        ctx = None
+        try:
+            await _ensure()
+            ctx = await _br.new_context(
+                user_agent=_UA, viewport={"width": 1280, "height": 800}, locale="en-US"
+            )
+            page = await ctx.new_page()
+            await _stealth.apply_stealth_async(page)
+            box = {"items": None}
+
+            async def on_resp(resp):
+                if "api/story/item_list" in resp.url and box["items"] is None:
+                    try:
+                        j = await resp.json()
+                        if "itemList" in j:
+                            box["items"] = j.get("itemList") or []
+                    except Exception:
+                        pass
+
+            page.on("response", on_resp)
+            try:
+                await page.goto(
+                    f"https://www.tiktok.com/@{username}",
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+            except Exception:
+                pass
+
+            for _ in range(15):
+                if box["items"] is not None:
+                    break
+                await page.wait_for_timeout(300)
+
+            items = box["items"] or []
+            return [_norm(it) for it in items if it.get("id")]
+        except Exception:
+            return []
+        finally:
+            if ctx is not None:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+

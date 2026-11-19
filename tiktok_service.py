@@ -13,6 +13,7 @@ import asyncio
 import logging
 import tempfile
 import time
+import urllib.parse
 import httpx
 
 log = logging.getLogger("tiktokbot.service")
@@ -63,11 +64,20 @@ def extract_snowflake_timestamp(post_id: str | int | None) -> int | None:
     return None
 
 
+_PROFILE_CACHE: dict[str, tuple[float, dict]] = {}
+
+
 async def fetch_profile(username: str) -> dict | None:
     """Return a normalized profile dict for a username, or None if not found."""
     username = clean_username(username)
     if not username:
         return None
+
+    t_now = time.time()
+    cached = _PROFILE_CACHE.get(username)
+    if cached and (t_now - cached[0]) < 60:
+        return cached[1]
+
     user, stats = None, None
 
     # 1) Countik public API (fast, reliable on datacenter IPs without blocking)
@@ -76,7 +86,7 @@ async def fetch_profile(username: str) -> dict | None:
         async with AsyncSession(impersonate="chrome120", verify=False) as s:
             rc = await s.get(
                 f"https://countik.com/api/exist/{username}",
-                timeout=10,
+                timeout=8,
             )
             if rc.status_code == 200:
                 cj = rc.json()
@@ -107,7 +117,7 @@ async def fetch_profile(username: str) -> dict | None:
         log.warning("Countik fetch_profile error for %s: %s", username, e)
 
     # 2) Direct scrape with curl_cffi (rich fields, 0.4s fast bypass)
-    if user is None or not stats or not stats.get("followerCount"):
+    if user is None or not stats or stats.get("followerCount") is None:
         try:
             from curl_cffi.requests import AsyncSession
             headers = {
@@ -116,7 +126,7 @@ async def fetch_profile(username: str) -> dict | None:
                 "Accept-Language": "en-US,en;q=0.9",
             }
             async with AsyncSession(impersonate="chrome120", verify=False) as s:
-                r = await s.get(f"https://www.tiktok.com/@{username}", headers=headers, timeout=10)
+                r = await s.get(f"https://www.tiktok.com/@{username}", headers=headers, timeout=8)
                 if r.status_code == 200:
                     m = _RE.search(r.text)
                     if m:
@@ -133,14 +143,14 @@ async def fetch_profile(username: str) -> dict | None:
             pass
 
     # 3) tikwm fallback / stats enrichment
-    if user is None or not stats or not stats.get("followerCount"):
+    if user is None or not stats or stats.get("followerCount") is None:
         try:
             from curl_cffi.requests import AsyncSession
             async with AsyncSession(impersonate="chrome120", verify=False) as s:
                 r = await s.post(
                     "https://www.tikwm.com/api/user/info",
                     data={"unique_id": username},
-                    timeout=10,
+                    timeout=8,
                 )
                 if r.status_code == 200:
                     j = r.json()
@@ -164,7 +174,7 @@ async def fetch_profile(username: str) -> dict | None:
             pass
 
     # 4) Headless browser fallback
-    if user is None or not stats or not stats.get("followerCount"):
+    if user is None or not stats or stats.get("followerCount") is None:
         try:
             import browser_fetch as BF
             u, s = await BF.fetch_profile_browser(username)
@@ -177,7 +187,10 @@ async def fetch_profile(username: str) -> dict | None:
     if not user:
         return None
     stats = stats or {}
-    return _normalize(user, stats)
+    res = _normalize(user, stats)
+    if res:
+        _PROFILE_CACHE[username] = (t_now, res)
+    return res
 
 
 def _normalize(user: dict, stats: dict) -> dict:
@@ -280,76 +293,111 @@ def _pick_media(item: dict) -> dict:
     }
 
 
-async def fetch_stories(username: str) -> list[dict]:
+async def fetch_stories(username: str, author_id: str | None = None) -> list[dict]:
     """Fetch currently-active public stories. Returns [] if none."""
     username = clean_username(username)
     out = []
+
+    # 1) Direct Native TikTok Story API (Fastest, zero-browser, 100% reliable)
+    try:
+        if not author_id:
+            p = await fetch_profile(username)
+            author_id = (p.get("id") if p else None) or (p.get("uid") if p else None)
+        if author_id:
+            from curl_cffi.requests import AsyncSession
+            clean_ref = urllib.parse.quote(str(username or ""))
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+                "Referer": f"https://www.tiktok.com/@{clean_ref}",
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+            url = f"https://www.tiktok.com/api/story/item_list/?aid=1988&app_name=tiktok_web&authorId={author_id}&count=12&cursor=0"
+            async with AsyncSession(impersonate="chrome120", verify=False) as s:
+                r = await s.get(url, headers=headers, timeout=8)
+                if r.status_code == 200:
+                    j = r.json()
+                    items = j.get("itemList") or []
+                    for it in items:
+                        sid = str(it.get("id") or "")
+                        if not sid:
+                            continue
+                        imgs = []
+                        for im in (it.get("imagePost") or {}).get("images") or []:
+                            ulist = (im.get("imageURL") or {}).get("urlList") or []
+                            if ulist:
+                                imgs.append(ulist[0])
+                        v = it.get("video") or {}
+                        play = v.get("playAddr") or v.get("downloadAddr") or None
+                        cover = v.get("cover") or v.get("originCover") or (imgs[0] if imgs else None)
+                        music = (it.get("music") or {}).get("playUrl")
+                        stats = it.get("stats") or {}
+                        out.append({
+                            "id": sid,
+                            "title": it.get("desc") or "Story",
+                            "play": play,
+                            "cover": cover,
+                            "images": imgs,
+                            "music": music,
+                            "create_time": it.get("createTime") or 0,
+                            "play_count": stats.get("playCount", 0),
+                            "digg_count": stats.get("diggCount", 0),
+                            "comment_count": stats.get("commentCount", 0),
+                            "share_count": stats.get("shareCount", 0),
+                            "collect_count": stats.get("collectCount", 0),
+                        })
+                    return out
+    except Exception as e:
+        log.warning("direct story api error for %s: %s", username, e)
+
+    # 2) Fallback to TikWM ONLY if direct API failed
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Referer": "https://tikwm.com/",
         "Origin": "https://tikwm.com",
     }
-    for host in ("https://www.tikwm.com", "https://tikwm.com"):
-        try:
-            from curl_cffi.requests import AsyncSession
-            async with AsyncSession(impersonate="chrome120", verify=False) as s:
-                # 1) Try GET first
-                r = await s.get(f"{host}/api/user/story?unique_id={username}", headers=headers, timeout=10)
-                if r.status_code == 200:
-                    j = r.json()
-                    if j.get("code") == 0:
-                        for it in j.get("data", {}).get("videos", []):
-                            m = _pick_media(it)
-                            if m["id"]:
-                                out.append(m)
-                        if out:
-                            return out
-                # 2) Fallback to POST
-                r = await s.post(f"{host}/api/user/story", data={"unique_id": username}, headers=headers, timeout=10)
-                if r.status_code == 200:
-                    j = r.json()
-                    if j.get("code") == 0:
-                        for it in j.get("data", {}).get("videos", []):
-                            m = _pick_media(it)
-                            if m["id"]:
-                                out.append(m)
-                        if out:
-                            return out
-        except Exception:
-            pass
+    try:
+        from curl_cffi.requests import AsyncSession
+        async with AsyncSession(impersonate="chrome120", verify=False) as s:
+            r = await s.get(f"https://www.tikwm.com/api/user/story?unique_id={username}", headers=headers, timeout=5)
+            if r.status_code == 200:
+                j = r.json()
+                if j.get("code") == 0:
+                    for it in j.get("data", {}).get("videos", []):
+                        m = _pick_media(it)
+                        if m.get("id"):
+                            out.append(m)
+                    if out:
+                        return out
+    except Exception:
+        pass
     return out
 
 
 async def fetch_posts(username: str, count: int = 6):
-    """Fetch latest public posts. Tries tikwm, then fallback.
+    """Fetch latest public posts. Tries tikwm.
     Returns list, or None if all sources fail."""
     username = clean_username(username)
-    for host in ("https://www.tikwm.com", "https://tikwm.com"):
-        try:
-            from curl_cffi.requests import AsyncSession
-            async with AsyncSession(impersonate="chrome120", verify=False) as s:
-                r = await s.get(f"{host}/api/user/posts?unique_id={username}&count={count}&cursor=0", timeout=10)
-                if r.status_code == 200:
-                    j = r.json()
-                    if j.get("code") == 0:
-                        vids = [_pick_media(it) for it in j["data"].get("videos", []) if (it.get("video_id") or it.get("id"))]
-                        if vids:
-                            return vids
-                r_post = await s.post(f"{host}/api/user/posts", data={"unique_id": username, "count": str(count), "cursor": "0"}, timeout=10)
-                if r_post.status_code == 200:
-                    j = r_post.json()
-                    if j.get("code") == 0:
-                        vids = [_pick_media(it) for it in j["data"].get("videos", []) if (it.get("video_id") or it.get("id"))]
-                        if vids:
-                            return vids
-        except Exception:
-            pass
-    # fallback: headless browser if available
     try:
-        import browser_fetch
-        return await browser_fetch.fetch_posts(username, count)
+        from curl_cffi.requests import AsyncSession
+        async with AsyncSession(impersonate="chrome120", verify=False) as s:
+            r = await s.get(f"https://www.tikwm.com/api/user/posts?unique_id={username}&count={count}&cursor=0", timeout=6)
+            if r.status_code == 200:
+                j = r.json()
+                if j.get("code") == 0:
+                    vids = [_pick_media(it) for it in j["data"].get("videos", []) if (it.get("video_id") or it.get("id"))]
+                    if vids:
+                        return vids
+            r_post = await s.post("https://www.tikwm.com/api/user/posts", data={"unique_id": username, "count": str(count), "cursor": "0"}, timeout=6)
+            if r_post.status_code == 200:
+                j = r_post.json()
+                if j.get("code") == 0:
+                    vids = [_pick_media(it) for it in j["data"].get("videos", []) if (it.get("video_id") or it.get("id"))]
+                    if vids:
+                        return vids
     except Exception:
-        return None
+        pass
+    return None
 
 
 def _b64_decode(token: str) -> str:

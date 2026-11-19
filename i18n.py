@@ -317,19 +317,36 @@ def get_msg(lang: str, key: str) -> str:
     return lang_dict.get(key, MESSAGES["en"].get(key, ""))
 
 
-def get_start_text(lang: str) -> str:
+def get_start_text(lang: str, user=None) -> str:
+    if lang == "ar":
+        user_mention = ""
+        if user:
+            u_name = getattr(user, "username", None)
+            if u_name:
+                user_mention = f"[@{u_name}]، "
+            elif getattr(user, "first_name", None):
+                user_mention = f"[{user.first_name}]، "
+        second_line = f"{user_mention}بوتك الأول لتجربة متكاملة وسريعة."
+        return (
+            "أهلاً بك عزيزي المستخدم في عالم تيك توك الذكي! 🤖\n"
+            f"{second_line}\n"
+            "ما يمكنني تقديمه لك:!\n\n"
+            "• 📊 معلومات شاملة عن حسابات تيك توك.\n\n"
+            "• 👁️ مراقبة الحسابات بدقة عالية.\n\n"
+            "• 📥 تنزيل الفيديوهات بسرعة وبدون علامة مائية.\n"
+            "اختر ما تحتاجه من الأزرار بالأسفل للبدء فوراً! ⚡"
+        )
     title = get_msg(lang, "start_title")
     body = get_msg(lang, "start_body")
     return f"✨ <b>{title}</b>\n\n{body}"
 
 
 def get_main_keyboard(lang: str, is_admin: bool = False) -> InlineKeyboardMarkup:
-    """Builds the main interactive keyboard in the user's language."""
+    """Builds the main keyboard with ONLY the single monitor button as requested."""
+    btn_text = "👁 مراقبة حساب تيك توك" if lang == "ar" else get_msg(lang, "btn_mon")
     kb = [
-        [InlineKeyboardButton(get_msg(lang, "btn_mon"), callback_data="main_monitors")],
+        [InlineKeyboardButton(btn_text, callback_data="main_monitors")]
     ]
-    if is_admin:
-        kb.append([InlineKeyboardButton("🛠 لوحة تحكم الإدارة", callback_data="adm:home")])
     return InlineKeyboardMarkup(kb)
 
 
