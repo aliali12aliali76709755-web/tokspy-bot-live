@@ -180,8 +180,11 @@ class HealthHandler(BaseHTTPRequestHandler):
     def _handle_get(self):
         parsed = urllib.parse.urlparse(self.path)
 
+        qs = urllib.parse.parse_qs(parsed.query)
+        admin_key = os.environ.get("ADMIN_KEY") or os.environ.get("ADMIN_PASSWORD", "76891796")
+        provided_key = qs.get("key", [None])[0] or self.headers.get("X-Admin-Key")
+
         if parsed.path == "/click":
-            qs = urllib.parse.parse_qs(parsed.query)
             ref = qs.get("ref", ["direct"])[0]
             VISIT_QUEUE.put({"ref": ref, "click": True})
             self.send_response(204)
@@ -189,6 +192,12 @@ class HealthHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/logs":
+            if provided_key != admin_key:
+                self.send_response(401)
+                self.send_header('Content-type', 'text/plain; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(b"Unauthorized: Missing or invalid key")
+                return
             logs_text = "\n".join(LOG_BUFFER)
             payload = logs_text.encode('utf-8')
             self.send_response(200)
@@ -199,7 +208,19 @@ class HealthHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/wisp_renew":
+            if provided_key != admin_key:
+                self.send_response(401)
+                self.send_header('Content-type', 'text/plain; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(b"Unauthorized: Missing or invalid key")
+                return
             cookie = os.environ.get("WISP_COOKIE", "")
+            if not cookie:
+                self.send_response(400)
+                self.send_header('Content-type', 'application/json; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(b'{"error": "WISP_COOKIE not configured"}')
+                return
             out = {}
             try:
                 req = urllib.request.Request(

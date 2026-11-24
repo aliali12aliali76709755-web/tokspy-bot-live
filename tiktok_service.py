@@ -293,7 +293,7 @@ def _pick_media(item: dict) -> dict:
     }
 
 
-async def fetch_stories(username: str, author_id: str | None = None) -> list[dict]:
+async def fetch_stories(username: str, author_id: str | None = None, **kwargs) -> list[dict]:
     """Fetch currently-active public stories. Returns [] if none."""
     username = clean_username(username)
     out = []

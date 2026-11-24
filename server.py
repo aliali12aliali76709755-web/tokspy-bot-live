@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Header, Query
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -6,21 +6,26 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict
-from typing import List
+from typing import List, Optional
 import uuid
 from datetime import datetime, timezone
-
+from urllib.parse import urlparse
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+# Safe MongoDB connection (do not crash on import if missing)
+mongo_url = os.environ.get('MONGO_URL', '')
+db_name = os.environ.get('DB_NAME', 'tokspy_db')
+if mongo_url:
+    client = AsyncIOMotorClient(mongo_url)
+    db = client[db_name]
+else:
+    client = None
+    db = None
 
 # Create the main app without a prefix
-app = FastAPI()
+app = FastAPI(title="TokSpy Bot API")
 
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
@@ -37,43 +42,60 @@ class StatusCheck(BaseModel):
 class StatusCheckCreate(BaseModel):
     client_name: str
 
-# Add your routes to the router instead of directly to app
+
 @api_router.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "TokSpy API Service Online"}
+
 
 @api_router.post("/status", response_model=StatusCheck)
 async def create_status_check(input: StatusCheckCreate):
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database connection not configured")
     status_dict = input.model_dump()
     status_obj = StatusCheck(**status_dict)
     
-    # Convert to dict and serialize datetime to ISO string for MongoDB
     doc = status_obj.model_dump()
     doc['timestamp'] = doc['timestamp'].isoformat()
     
     _ = await db.status_checks.insert_one(doc)
     return status_obj
 
+
 @api_router.get("/status", response_model=List[StatusCheck])
 async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database connection not configured")
     status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
     
-    # Convert ISO string timestamps back to datetime objects
     for check in status_checks:
         if isinstance(check['timestamp'], str):
             check['timestamp'] = datetime.fromisoformat(check['timestamp'])
     
     return status_checks
 
-# Include the router in the main app
+
+# Include public api router
 app.include_router(api_router)
 
-# --- Debug endpoints for QA of the TikTok bot service layer ---
-debug_router = APIRouter(prefix="/api/debug")
+
+# --- Authentication Dependency for Debug Endpoints ---
+ADMIN_KEY = os.environ.get("ADMIN_KEY") or os.environ.get("ADMIN_PASSWORD", "76891796")
+
+def verify_admin_key(
+    x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+    key: Optional[str] = Query(None, alias="key")
+):
+    provided = x_admin_key or key
+    if not provided or provided != ADMIN_KEY:
+        raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing admin key")
+    return True
+
+
+# --- Debug endpoints for QA of the TikTok bot service layer (Protected) ---
+debug_router = APIRouter(prefix="/api/debug", dependencies=[Depends(verify_admin_key)])
 import tiktok_service as tk
 import formatting as F
-from urllib.parse import urlparse
 
 
 def _akey(url):
@@ -117,22 +139,35 @@ async def dbg_avatar_stable(username: str):
 
 @debug_router.get("/posts/{username}")
 async def dbg_posts(username: str):
-    """Runs the posts fetch in a clean subprocess (avoids uvicorn's uvloop
-    incompatibility with Playwright). This mirrors what the bot process does."""
+    """Runs the posts fetch in a clean subprocess, falling back to direct service call."""
     import asyncio as _a
     import json as _j
     import re
     if not re.match(r"^[\w.\-]{1,30}$", username):
         return {"ok": False, "error": "bad username"}
+
+    cli_path = ROOT_DIR / "posts_cli.py"
+    if cli_path.exists():
+        try:
+            import sys as _sys
+            proc = await _a.create_subprocess_exec(
+                _sys.executable, str(cli_path), username,
+                cwd=str(ROOT_DIR), stdout=_a.subprocess.PIPE, stderr=_a.subprocess.PIPE,
+            )
+            out, _ = await _a.wait_for(proc.communicate(), timeout=30)
+            line = out.decode().strip().splitlines()[-1] if out else "{}"
+            parsed = _j.loads(line)
+            if parsed.get("ok"):
+                return parsed
+        except Exception:
+            pass
+
+    # Direct in-process fallback
     try:
-        import sys as _sys
-        proc = await _a.create_subprocess_exec(
-            _sys.executable, "posts_cli.py", username,
-            cwd=str(ROOT_DIR), stdout=_a.subprocess.PIPE, stderr=_a.subprocess.PIPE,
-        )
-        out, _ = await _a.wait_for(proc.communicate(), timeout=90)
-        line = out.decode().strip().splitlines()[-1] if out else "{}"
-        return _j.loads(line)
+        posts = await tk.fetch_posts(username, count=6)
+        if posts is None:
+            return {"ok": False, "posts": []}
+        return {"ok": True, "count": len(posts), "posts": posts}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -145,6 +180,19 @@ async def dbg_stories(username: str):
 
 @debug_router.get("/download")
 async def dbg_download(url: str):
+    # Strict TikTok domain validation (SSRF Protection)
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower()
+    allowed_domains = {
+        "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
+        "m.tiktok.com", "v.douyin.com", "douyin.com"
+    }
+    if not any(hostname == d or hostname.endswith("." + d) for d in allowed_domains):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid URL: Only TikTok domains (tiktok.com, vm.tiktok.com, vt.tiktok.com) are permitted"
+        )
+
     import time
     t0 = time.time()
     res = await tk.download_video(url)
@@ -189,4 +237,5 @@ logger = logging.getLogger(__name__)
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
-    client.close()
+    if client is not None:
+        client.close()

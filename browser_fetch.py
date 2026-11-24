@@ -9,8 +9,14 @@ import json
 import os
 import glob
 import asyncio
-from playwright.async_api import async_playwright
-from playwright_stealth import Stealth
+try:
+    from playwright.async_api import async_playwright
+    from playwright_stealth import Stealth
+    _PLAYWRIGHT_AVAILABLE = True
+except (ImportError, ModuleNotFoundError):
+    async_playwright = None
+    Stealth = None
+    _PLAYWRIGHT_AVAILABLE = False
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -24,7 +30,7 @@ _RE = re.compile(
 
 _pw = None
 _br = None
-_stealth = Stealth()
+_stealth = Stealth() if Stealth else None
 _lock = asyncio.Lock()
 _call_count = 0
 
@@ -58,6 +64,8 @@ def _find_executable():
 
 async def _ensure():
     global _pw, _br, _call_count
+    if not _PLAYWRIGHT_AVAILABLE:
+        return
     _call_count += 1
     if _call_count > 50:
         await _close_browser()
@@ -111,6 +119,8 @@ def _norm(it: dict) -> dict:
 
 async def fetch_profile_browser(username: str) -> tuple[dict | None, dict | None]:
     """Fetch public TikTok user profile and stats using headless Chromium with mobile emulation."""
+    if not _PLAYWRIGHT_AVAILABLE:
+        return None, None
     username = (username or "").lstrip("@").strip()
     if not username:
         return None, None
@@ -118,6 +128,8 @@ async def fetch_profile_browser(username: str) -> tuple[dict | None, dict | None
         ctx = None
         try:
             await _ensure()
+            if _pw is None or _br is None:
+                return None, None
             device = _pw.devices.get("iPhone 14", {})
             ctx = await _br.new_context(**device)
             page = await ctx.new_page()
@@ -160,6 +172,8 @@ async def fetch_profile_browser(username: str) -> tuple[dict | None, dict | None
 
 async def fetch_posts(username: str, count: int = 6):
     """Return list of latest public posts, or None on failure."""
+    if not _PLAYWRIGHT_AVAILABLE:
+        return None
     username = (username or "").lstrip("@").strip()
     if not username:
         return None
@@ -167,11 +181,14 @@ async def fetch_posts(username: str, count: int = 6):
         ctx = None
         try:
             await _ensure()
+            if _br is None:
+                return None
             ctx = await _br.new_context(
                 user_agent=_UA, viewport={"width": 1280, "height": 800}, locale="en-US"
             )
             page = await ctx.new_page()
-            await _stealth.apply_stealth_async(page)
+            if _stealth is not None:
+                await _stealth.apply_stealth_async(page)
             box = {"items": None}
 
             async def on_resp(resp):
@@ -221,6 +238,8 @@ async def fetch_posts(username: str, count: int = 6):
 async def fetch_stories_browser(username: str) -> list[dict]:
     """Fetch active public TikTok stories using headless Chromium.
     Intercepts the native api/story/item_list XHR issued by TikTok."""
+    if not _PLAYWRIGHT_AVAILABLE:
+        return []
     username = (username or "").lstrip("@").strip()
     if not username:
         return []
@@ -228,11 +247,14 @@ async def fetch_stories_browser(username: str) -> list[dict]:
         ctx = None
         try:
             await _ensure()
+            if _br is None:
+                return []
             ctx = await _br.new_context(
                 user_agent=_UA, viewport={"width": 1280, "height": 800}, locale="en-US"
             )
             page = await ctx.new_page()
-            await _stealth.apply_stealth_async(page)
+            if _stealth is not None:
+                await _stealth.apply_stealth_async(page)
             box = {"items": None}
 
             async def on_resp(resp):
