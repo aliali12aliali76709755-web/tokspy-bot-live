@@ -1434,6 +1434,7 @@ def _akey(url):
 def _track(p: dict) -> dict:
     """Fields watched for changes on monitored accounts."""
     return {
+        "_source": p.get("_source", "unknown"),
         "followerCount": p.get("followerCount"),
         "followingCount": p.get("followingCount"),
         "heartCount": p.get("heartCount"),
@@ -1443,6 +1444,7 @@ def _track(p: dict) -> dict:
         "signature": p.get("signature"),
         "bioLink": p.get("bioLink"),
         "avatar": _akey(p.get("avatar")),
+        "avatar_url": p.get("avatar"),
         "privateAccount": p.get("privateAccount"),
         "verified": p.get("verified"),
         "storyStatus": p.get("storyStatus"),
@@ -2015,82 +2017,127 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
     cur = _track(p)
     alerts = []
     chat = m["telegram_id"]
-    update = {"last": cur}
+
+    # Multi-cycle confirmation dict to eliminate 100% of provider bounce & false positives
+    pending = m.get("pending_changes") or {}
+    new_pending = {}
+    update = {}
+
+    src = cur.get("_source", "unknown")
+    is_countik = (src == "countik")
 
     # Protect against empty/glitched stats from upstream APIs
     ov, nv = last.get("videoCount") or 0, cur.get("videoCount") or 0
     if nv == 0 and ov > 0:
-        # Upstream API returned 0 or missing stats; ignore glitch and do not alert
         nv = ov
         cur["videoCount"] = ov
 
-    # Max historical video count to prevent flap loops (e.g. 26 <-> 27)
     max_v = max(m.get("max_video_count") or 0, ov)
 
-    # 1) Deleted videos (Anti-flap confirmation across checks)
+    # 1) Deleted videos (Anti-flap 2-cycle confirmation across checks)
     drop_count = ov - nv
-    pending_drop = m.get("pending_drop_count") or 0
+    pending_drop = pending.get("drop_count") or 0
     if drop_count > 0:
-        # Require confirmation: if this is the first time we see a drop, don't alert immediately.
-        # Record it as pending_drop. If the next check still shows the drop, then confirm and alert!
         if pending_drop == drop_count:
             # Confirmed drop across consecutive checks!
             alerts.append(f"🗑 <b>قام بحذف {drop_count} فيديو من الحساب!</b>")
-            update["pending_drop_count"] = 0
             update["max_video_count"] = nv
         else:
             # First time seeing this drop, wait for next cycle to confirm it's not a CDN bounce
-            update["pending_drop_count"] = drop_count
+            new_pending["drop_count"] = drop_count
             cur["videoCount"] = ov  # Do not drop last.videoCount yet
-    else:
-        update["pending_drop_count"] = 0
 
-    # 2) Nickname / Display Name
-    if last.get("nickname") and cur.get("nickname") and last["nickname"] != cur["nickname"]:
-        alerts.append(f"📛 <b>غيّر الاسم:</b>\n<b>السابق:</b> {F.esc(last['nickname'])}\n<b>الجديد:</b> {F.esc(cur['nickname'])}")
+    # 2) Nickname / Display Name (2-cycle confirmation)
+    old_nick = (last.get("nickname") or "").strip()
+    new_nick = (cur.get("nickname") or "").strip()
+    if old_nick and new_nick and old_nick != new_nick:
+        if pending.get("nickname") == new_nick:
+            alerts.append(f"📛 <b>غيّر الاسم:</b>\n<b>السابق:</b> {F.esc(old_nick)}\n<b>الجديد:</b> {F.esc(new_nick)}")
+        else:
+            new_pending["nickname"] = new_nick
+            cur["nickname"] = old_nick
 
     # 3) Username / Handle (update monitor record so future checks work)
-    if last.get("uniqueId") and cur.get("uniqueId") and last["uniqueId"] != cur["uniqueId"]:
-        old_u, new_u = last["uniqueId"], cur["uniqueId"]
-        alerts.append(f"✏️ <b>غيّر اليوزر:</b> @{old_u} ← @{new_u}")
-        update["uniqueId"] = new_u
-        uid = new_u
+    old_u = last.get("uniqueId") or ""
+    new_u = cur.get("uniqueId") or ""
+    if old_u and new_u and old_u.lower() != new_u.lower():
+        if pending.get("uniqueId") == new_u:
+            alerts.append(f"✏️ <b>غيّر اليوزر:</b> @{old_u} ← @{new_u}")
+            update["uniqueId"] = new_u
+            uid = new_u
+        else:
+            new_pending["uniqueId"] = new_u
+            cur["uniqueId"] = old_u
 
-    # 4) Bio / Signature
+    # 4) Bio / Signature (Normalized whitespace + 2-cycle confirmation)
     old_bio_raw = (last.get("signature") or "").strip()
     new_bio_raw = (cur.get("signature") or "").strip()
-    if "signature" in last and old_bio_raw != new_bio_raw:
-        old_bio = F.esc(old_bio_raw) or "—"
-        new_bio = F.esc(new_bio_raw) or "—"
-        alerts.append(f"📝 <b>غيّر البايو (الوصف):</b>\n<b>السابق:</b> <i>{old_bio}</i>\n<b>الجديد:</b> <i>{new_bio}</i>")
-
-    # 5) Bio Link
-    if "bioLink" in last and last.get("bioLink") != cur.get("bioLink"):
-        new_link = cur.get("bioLink")
-        if new_link:
-            alerts.append(f"🔗 <b>أضاف/غيّر الرابط في البايو:</b>\n{F.esc(new_link)}")
+    old_bio_norm = " ".join(old_bio_raw.split())
+    new_bio_norm = " ".join(new_bio_raw.split())
+    if "signature" in last and old_bio_norm != new_bio_norm:
+        if pending.get("signature") == new_bio_norm:
+            old_bio = F.esc(old_bio_raw) or "—"
+            new_bio = F.esc(new_bio_raw) or "—"
+            alerts.append(f"📝 <b>غيّر البايو (الوصف):</b>\n<b>السابق:</b> <i>{old_bio}</i>\n<b>الجديد:</b> <i>{new_bio}</i>")
         else:
-            alerts.append("🔗 <b>قام بحذف الرابط من البايو.</b>")
+            new_pending["signature"] = new_bio_norm
+            cur["signature"] = last.get("signature")
 
-    # 6) Avatar (Profile Picture) - send alert + the actual image
+    # 5) Bio Link (Countik does NOT return bioLink - ignore countik deletions! + 2-cycle confirmation)
+    if is_countik:
+        # Preserve last known bioLink when fetched via countik
+        cur["bioLink"] = last.get("bioLink")
+    elif "bioLink" in last and last.get("bioLink") != cur.get("bioLink"):
+        new_link = cur.get("bioLink")
+        if pending.get("bioLink") == new_link:
+            if new_link:
+                alerts.append(f"🔗 <b>أضاف/غيّر الرابط في البايو:</b>\n{F.esc(new_link)}")
+            else:
+                alerts.append("🔗 <b>قام بحذف الرابط من البايو.</b>")
+        else:
+            new_pending["bioLink"] = new_link
+            cur["bioLink"] = last.get("bioLink")
+
+    # 6) Avatar (Profile Picture) - Anti-flap CDN key + 2-cycle confirmation
     avatar_changed = False
-    if last.get("avatar") and cur.get("avatar") and _akey(last["avatar"]) != _akey(cur["avatar"]):
-        avatar_changed = True
-        alerts.append("🖼 <b>قام بتغيير صورة الملف الشخصي!</b>")
+    old_av = last.get("avatar")
+    new_av = cur.get("avatar")
+    if old_av and new_av and old_av != new_av:
+        if pending.get("avatar") == new_av:
+            avatar_changed = True
+            alerts.append("🖼 <b>قام بتغيير صورة الملف الشخصي!</b>")
+        else:
+            new_pending["avatar"] = new_av
+            cur["avatar"] = old_av
+            cur["avatar_url"] = last.get("avatar_url")
 
-    # 7) Privacy (Public / Private)
-    if last.get("privateAccount") is not None and last.get("privateAccount") != cur.get("privateAccount"):
-        alerts.append("🔒 <b>حوّل الحساب إلى خاص (Private).</b>" if cur.get("privateAccount") else "🔓 <b>حوّل الحساب إلى عام (Public).</b>")
+    # 7) Privacy (Public / Private) - Countik does NOT support privacy flag
+    if is_countik:
+        cur["privateAccount"] = last.get("privateAccount")
+    elif last.get("privateAccount") is not None and last.get("privateAccount") != cur.get("privateAccount"):
+        new_priv = cur.get("privateAccount")
+        if pending.get("privateAccount") == new_priv:
+            alerts.append("🔒 <b>حوّل الحساب إلى خاص (Private).</b>" if new_priv else "🔓 <b>حوّل الحساب إلى عام (Public).</b>")
+        else:
+            new_pending["privateAccount"] = new_priv
+            cur["privateAccount"] = last.get("privateAccount")
 
-    # 8) Verification Badge
-    if last.get("verified") is not None and last.get("verified") != cur.get("verified"):
-        alerts.append("✔️ <b>أصبح الحساب موثّقاً رسمياً!</b>" if cur.get("verified") else "❌ <b>تمت إزالة علامة التوثيق.</b>")
+    # 8) Verification Badge - Countik is not reliable for verified status
+    if is_countik:
+        cur["verified"] = last.get("verified")
+    elif last.get("verified") is not None and last.get("verified") != cur.get("verified"):
+        new_ver = cur.get("verified")
+        if pending.get("verified") == new_ver:
+            alerts.append("✔️ <b>أصبح الحساب موثّقاً رسمياً!</b>" if new_ver else "❌ <b>تمت إزالة علامة التوثيق.</b>")
+        else:
+            new_pending["verified"] = new_ver
+            cur["verified"] = last.get("verified")
 
     # 9) Followers Count (Anti-spam threshold)
     of, nf = last.get("followerCount") or 0, cur.get("followerCount") or 0
     if of and nf and nf != of:
         diff_f = abs(nf - of)
-        threshold_f = max(5, int(of * 0.005)) if of >= 500 else 3
+        threshold_f = max(10, int(of * 0.01)) if of >= 500 else 5
         if diff_f >= threshold_f:
             arrow = "📈" if nf > of else "📉"
             alerts.append(f"{arrow} <b>المتابعون:</b> {nf-of:+,} (الإجمالي الآن: {F.fmt_num(nf)})")
@@ -2101,7 +2148,7 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
     og, ng = last.get("followingCount") or 0, cur.get("followingCount") or 0
     if og and ng and ng != og:
         diff_g = abs(ng - og)
-        if diff_g >= 3:
+        if diff_g >= 5:
             alerts.append(f"➡️ <b>قائمة المتابَعين (Following):</b> {ng-og:+,} (الآن {F.fmt_num(ng)})")
         else:
             cur["followingCount"] = og  # Keep previous count until threshold
@@ -2126,18 +2173,20 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
                 return
 
     # If avatar changed, send the new photo directly
-    if avatar_changed and p.get("avatar"):
-        try:
-            b_av = await _download_bytes(p.get("avatar"))
-            if b_av:
-                await context.bot.send_photo(
-                    chat,
-                    photo=b_av,
-                    caption=f"🖼 <b>الصورة الجديدة لملف @{F.esc(uid)} الشخصي:</b>",
-                    parse_mode=ParseMode.HTML,
-                )
-        except Exception as e:
-            log.warning("avatar photo alert failed: %s", e)
+    if avatar_changed:
+        av_target = p.get("avatar") or cur.get("avatar_url")
+        if av_target:
+            try:
+                b_av = await _download_bytes(av_target)
+                if b_av:
+                    await context.bot.send_photo(
+                        chat,
+                        photo=b_av,
+                        caption=f"🖼 <b>الصورة الجديدة لملف @{F.esc(uid)} الشخصي:</b>",
+                        parse_mode=ParseMode.HTML,
+                    )
+            except Exception as e:
+                log.warning("avatar photo alert failed: %s", e)
 
     # --- stories: fetch & send new ones directly ---
     try:
@@ -2156,19 +2205,28 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
     except Exception as e:
         log.warning("story handling failed: %s", e)
 
-    # --- posts: fetch & send new ones directly ONLY IF nv > max_v ---
+    # --- posts: fetch & send new ones directly ONLY IF genuine new post exists or confirmed ---
     if nv > max_v and max_v > 0:
         new_cnt = nv - max_v
+        posts = None
         try:
             posts = await tk.fetch_posts(uid, 6)
-            known_v = m.get("known_videos") or []
-            kv = set(known_v)
-            new_posts = [pp for pp in (posts or []) if pp.get("id") and pp["id"] not in kv]
-            if new_posts:
-                for pp in reversed(new_posts):  # oldest first
-                    await _send_media(context, chat, uid, pp, "post")
-            else:
-                # Video count genuinely increased
+        except Exception as e:
+            log.warning("posts fetch failed: %s", e)
+
+        known_v = m.get("known_videos") or []
+        kv = set(known_v)
+        new_posts = [pp for pp in (posts or []) if pp.get("id") and pp["id"] not in kv]
+        if new_posts:
+            # Actual new posts verified! Send them!
+            for pp in reversed(new_posts):  # oldest first
+                await _send_media(context, chat, uid, pp, "post")
+            update["known_videos"] = list(dict.fromkeys(known_v + [pp["id"] for pp in posts if pp.get("id")]))[-80:]
+            update["max_video_count"] = nv
+        else:
+            # No new post returned by fetch_posts (could be CDN glitch or private/repost)
+            # Require 2-cycle confirmation before claiming a new video was posted!
+            if pending.get("new_video_count") == nv:
                 await context.bot.send_message(
                     chat,
                     f"🎬 <b>تنبيه مراقبة: منشور جديد!</b>\n"
@@ -2178,16 +2236,17 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
                     f"يمكنك فتح الحساب مباشرة لمشاهدته أو إرسال رابطه لتحميله بدون علامة مائية.",
                     parse_mode=ParseMode.HTML,
                 )
-            if posts:
-                update["known_videos"] = list(dict.fromkeys(known_v + [pp["id"] for pp in posts if pp.get("id")]))[-80:]
-        except Exception as e:
-            log.warning("posts handling failed: %s", e)
-        update["max_video_count"] = nv
+                update["max_video_count"] = nv
+            else:
+                new_pending["new_video_count"] = nv
+                cur["videoCount"] = ov  # Hold previous count until confirmed
     elif m.get("max_video_count") is None:
         update["max_video_count"] = max(ov, nv)
     elif m.get("known_videos") is None:
         update["known_videos"] = []
 
+    update["last"] = cur
+    update["pending_changes"] = new_pending
     await db.monitors.update_one({"_id": m["_id"]}, {"$set": update})
 
 

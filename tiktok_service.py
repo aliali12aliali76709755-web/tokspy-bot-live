@@ -104,6 +104,7 @@ async def fetch_profile(username: str) -> dict | None:
                         "avatarLarger": cj.get("avatarThumb"),
                         "verified": bool(cj.get("verified")),
                         "createTime": ctime,
+                        "_source": "countik",
                     }
                     stats = {
                         "followerCount": cj.get("followerCount", 0),
@@ -138,6 +139,7 @@ async def fetch_profile(username: str) -> dict | None:
                         )
                         if info.get("user"):
                             user = info["user"]
+                            user["_source"] = "direct"
                             stats = info.get("statsV2") or info.get("stats") or {}
         except Exception:
             pass
@@ -167,8 +169,11 @@ async def fetch_profile(username: str) -> dict | None:
                         }
                         if user is None:
                             user = d.get("user", {})
+                            user["_source"] = "tikwm"
                             stats = tikwm_stats
                         else:
+                            if not user.get("_source"):
+                                user["_source"] = "tikwm"
                             stats = tikwm_stats
         except Exception:
             pass
@@ -180,6 +185,7 @@ async def fetch_profile(username: str) -> dict | None:
             u, s = await BF.fetch_profile_browser(username)
             if u:
                 user = u
+                user["_source"] = "browser"
                 stats = s
         except Exception:
             pass
@@ -197,7 +203,9 @@ def _normalize(user: dict, stats: dict) -> dict:
     bl = user.get("bioLink") or {}
     ci = user.get("commerceUserInfo") or {}
     pt = user.get("profileTab") or {}
+    src = user.get("_source", "unknown")
     return {
+        "_source": src,
         "uniqueId": user.get("uniqueId", ""),
         "id": user.get("id", ""),
         "secUid": user.get("secUid", ""),
