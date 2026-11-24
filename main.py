@@ -474,18 +474,43 @@ def run_http_server():
     server.serve_forever()
 
 def keep_alive():
-    """Ping local HTTP health check every 60s to ensure event loop and threads stay active."""
+    """Ping both public Render URL and local HTTP health check every 180s to prevent spin-down."""
     port = int(os.environ.get("PORT", "11648"))
     local_url = f"http://127.0.0.1:{port}/health"
+    ext_url = os.environ.get("RENDER_EXTERNAL_URL") or "https://tokspy-telegram-bot-ov5o.onrender.com"
+    health_url = ext_url.rstrip("/") + "/health"
+
     time.sleep(15)
+    root_logger.info("KeepAlive active. Targeting public URL %s every 180s to prevent spin-down.", health_url)
+    import ssl
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+
     while True:
+        # 1. External HTTPS Ping -> Hits Render load balancer, resetting the 15-minute idle counter
         try:
-            req = urllib.request.Request(local_url, headers={"User-Agent": "TokSpyInternalKeepAlive/1.0"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            req_ext = urllib.request.Request(
+                health_url,
+                headers={"User-Agent": "TokSpyExternalKeepAlive/2.0"}
+            )
+            with urllib.request.urlopen(req_ext, timeout=20, context=ssl_ctx) as resp:
                 pass
         except Exception as e:
-            root_logger.warning("KeepAlive ping notice: %s", e)
-        time.sleep(60)
+            root_logger.warning("External KeepAlive ping notice: %s", e)
+
+        # 2. Local loopback ping -> Keeps internal event loop alive
+        try:
+            req_loc = urllib.request.Request(
+                local_url,
+                headers={"User-Agent": "TokSpyInternalKeepAlive/1.0"}
+            )
+            with urllib.request.urlopen(req_loc, timeout=10) as resp:
+                pass
+        except Exception as e:
+            root_logger.warning("Local KeepAlive ping notice: %s", e)
+
+        time.sleep(180)  # Ping every 3 minutes (well below Render's 15m limit)
 
 def wisp_auto_renew():
     """Keep free WispByte server renewed continuously every 60 minutes."""

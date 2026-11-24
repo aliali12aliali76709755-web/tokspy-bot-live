@@ -314,7 +314,7 @@ async def fetch_stories(username: str, author_id: str | None = None, **kwargs) -
             }
             url = f"https://www.tiktok.com/api/story/item_list/?aid=1988&app_name=tiktok_web&authorId={author_id}&count=12&cursor=0"
             async with AsyncSession(impersonate="chrome120", verify=False) as s:
-                r = await s.get(url, headers=headers, timeout=8)
+                r = await s.get(url, headers=headers, timeout=10)
                 if r.status_code == 200:
                     j = r.json()
                     items = j.get("itemList") or []
@@ -346,11 +346,19 @@ async def fetch_stories(username: str, author_id: str | None = None, **kwargs) -
                             "share_count": stats.get("shareCount", 0),
                             "collect_count": stats.get("collectCount", 0),
                         })
-                    return out
+                    if out:
+                        return out
     except Exception as e:
         log.warning("direct story api error for %s: %s", username, e)
 
-    # 2) Fallback to TikWM ONLY if direct API failed
+    # 2) Try browser_fetch with Playwright if installed
+    try:
+        import browser_fetch as BF
+        stories = await BF.fetch_stories_browser(username)
+        if stories:
+            return stories
+    except Exception as e:
+        log.warning("browser_fetch stories error for %s: %s", username, e)
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Referer": "https://tikwm.com/",
