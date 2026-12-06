@@ -24,7 +24,8 @@ import time
 import urllib.request
 import logging
 from collections import deque
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import urllib.parse
 import json
 import re
@@ -159,6 +160,17 @@ def visitor_flush_worker():
 
 
 class HealthHandler(BaseHTTPRequestHandler):
+    def _send_json(self, code: int, obj: dict):
+        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
+        self.wfile.flush()
+        self.close_connection = True
+
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/click":
@@ -168,6 +180,34 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        if parsed.path.startswith("/tg/webhook/"):
+            bot_id = parsed.path[len("/tg/webhook/"):].strip("/")
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+            expected_secret = bot.get_webhook_secret()
+            provided_secret = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            if not expected_secret or not hmac.compare_digest(provided_secret, expected_secret):
+                if 0 < content_len <= 65536:
+                    try:
+                        self.rfile.read(content_len)
+                    except Exception:
+                        pass
+                return self._send_json(403, {"ok": False, "error": "forbidden"})
+            if content_len <= 0 or content_len > 2 * 1024 * 1024:
+                return self._send_json(413 if content_len > 2 * 1024 * 1024 else 400, {"ok": False, "error": "invalid_body_size"})
+            raw_body = self.rfile.read(content_len)
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                return self._send_json(400, {"ok": False, "error": "invalid_json"})
+            if not isinstance(payload, dict):
+                return self._send_json(400, {"ok": False, "error": "invalid_payload"})
+            status = bot.dispatch_webhook_update(bot_id, payload)
+            if status == "not_found":
+                return self._send_json(404, {"ok": False, "error": "unknown_bot"})
+            return self._send_json(200, {"ok": True, "status": status})
         self.send_response(404)
         self.end_headers()
 
@@ -486,7 +526,7 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def run_http_server():
     port = int(os.environ.get("PORT", "11648"))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
     server.serve_forever()
 
 def keep_alive():
@@ -636,7 +676,6 @@ def cleanup_on_exit():
 
 
 import atexit
-atexit.register(cleanup_on_exit)
 
 
 def run_bot_supervised():
@@ -669,6 +708,7 @@ def run_bot_supervised():
 
 
 if __name__ == "__main__":
+    atexit.register(cleanup_on_exit)
     t_flush = threading.Thread(target=visitor_flush_worker, daemon=True)
     t_flush.start()
 

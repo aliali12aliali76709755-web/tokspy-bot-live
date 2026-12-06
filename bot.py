@@ -19,6 +19,8 @@ import logging
 import asyncio
 import difflib
 import httpx
+import hmac
+import secrets
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -2809,6 +2811,168 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
                 pass
 
 
+_WEBHOOK_APPS: dict[str, tuple[Application, asyncio.AbstractEventLoop, str, str]] = {}
+_RUNTIME_WEBHOOK_SECRET: str = ""
+_NON_PRIVATE_CHAT_FIELDS = (
+    "message",
+    "edited_message",
+    "channel_post",
+    "edited_channel_post",
+    "my_chat_member",
+    "chat_member",
+    "message_reaction",
+    "message_reaction_count",
+    "chat_boost",
+    "removed_chat_boost",
+    "business_message",
+    "edited_business_message",
+    "deleted_business_messages",
+)
+
+
+def get_webhook_secret() -> str:
+    """Return configured Telegram webhook secret or per-process generated secret."""
+    global _RUNTIME_WEBHOOK_SECRET
+    env_sec = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    if env_sec:
+        return env_sec
+    if not _RUNTIME_WEBHOOK_SECRET:
+        _RUNTIME_WEBHOOK_SECRET = secrets.token_urlsafe(32)
+    return _RUNTIME_WEBHOOK_SECRET
+
+
+def is_non_private_webhook_payload(payload: dict) -> bool:
+    """Return True if a raw Telegram webhook update payload targets a non-private chat."""
+    if not isinstance(payload, dict):
+        return False
+    for key in _NON_PRIVATE_CHAT_FIELDS:
+        obj = payload.get(key)
+        if isinstance(obj, dict):
+            chat = obj.get("chat")
+            if isinstance(chat, dict):
+                ctype = chat.get("type")
+                if ctype and ctype != "private":
+                    return True
+                cid = chat.get("id")
+                if cid is not None and not is_private_target_chat_id(cid):
+                    return True
+    cb = payload.get("callback_query")
+    if isinstance(cb, dict):
+        cb_msg = cb.get("message")
+        if isinstance(cb_msg, dict):
+            chat = cb_msg.get("chat")
+            if isinstance(chat, dict):
+                ctype = chat.get("type")
+                if ctype and ctype != "private":
+                    return True
+                cid = chat.get("id")
+                if cid is not None and not is_private_target_chat_id(cid):
+                    return True
+    return False
+
+
+async def _safe_process_webhook_update(target_app: Application, payload: dict):
+    try:
+        upd = Update.de_json(payload, target_app.bot)
+        if not upd:
+            return
+        if upd.chat_join_request is None and not is_private_chat(upd):
+            return
+        await target_app.process_update(upd)
+    except Exception as e:
+        log.warning("Webhook update processing error: %s", e, exc_info=True)
+
+
+def dispatch_webhook_update(bot_id: str, payload: dict) -> str:
+    """Dispatch a verified Telegram webhook update to a registered muted bot Application."""
+    entry = _WEBHOOK_APPS.get(str(bot_id))
+    if not entry:
+        return "not_found"
+    if is_non_private_webhook_payload(payload):
+        log.info("🔇 Muted non-private webhook update for bot_id=%s", bot_id)
+        return "muted_non_private"
+    target_app, loop, _, _ = entry
+    asyncio.run_coroutine_threadsafe(_safe_process_webhook_update(target_app, payload), loop)
+    return "queued"
+
+
+async def _configure_scoped_commands(target_bot):
+    """Clear group/default command scopes and register private-only commands."""
+    install_group_mute_guard(target_bot)
+    try:
+        await target_bot.delete_my_commands(scope=BotCommandScopeDefault())
+        await target_bot.delete_my_commands(scope=BotCommandScopeAllGroupChats())
+        await target_bot.delete_my_commands(scope=BotCommandScopeAllChatAdministrators())
+        await target_bot.set_my_commands(commands=i18n.BOT_COMMANDS["ar"], scope=BotCommandScopeAllPrivateChats())
+        await target_bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+
+        for adm_id in ADMIN_IDS:
+            try:
+                await target_bot.set_my_commands(
+                    commands=i18n.ADMIN_COMMANDS["ar"],
+                    scope=BotCommandScopeChat(chat_id=adm_id)
+                )
+            except Exception as e_adm:
+                log.warning("Could not set admin commands for %s: %s", adm_id, e_adm)
+        log.info("Commands and menu button registered successfully (scoped).")
+    except Exception as e:
+        log.warning("Menu / commands registration notice: %s", e)
+
+
+async def _start_extra_webhook_apps(host_bot_id: int | None):
+    """Initialize muted webhook Applications for any EXTRA_WEBHOOK_BOT_TOKENS."""
+    raw_tokens = os.environ.get("EXTRA_WEBHOOK_BOT_TOKENS", "").strip()
+    if not raw_tokens:
+        return
+    base_url = (os.environ.get("WEBHOOK_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if not base_url:
+        log.warning("EXTRA_WEBHOOK_BOT_TOKENS set without WEBHOOK_BASE_URL/RENDER_EXTERNAL_URL; skipping webhooks.")
+        return
+    secret = get_webhook_secret()
+    loop = asyncio.get_running_loop()
+    tokens = [t.strip() for t in re.split(r"[\s,;]+", raw_tokens) if ":" in t]
+    for tok in tokens:
+        bid = tok.split(":", 1)[0].strip()
+        if not bid or (host_bot_id is not None and bid == str(host_bot_id)) or bid in _WEBHOOK_APPS:
+            continue
+        try:
+            extra_app = build_application(token=tok, register_jobs=False, attach_lifecycle=False)
+            await extra_app.initialize()
+            await _configure_scoped_commands(extra_app.bot)
+            await extra_app.start()
+            wh_url = f"{base_url}/tg/webhook/{bid}"
+            await extra_app.bot.set_webhook(
+                url=wh_url,
+                secret_token=secret,
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False,
+            )
+            _WEBHOOK_APPS[bid] = (extra_app, loop, tok, wh_url)
+            log.info("Registered muted webhook bot_id=%s -> %s", bid, wh_url)
+        except Exception as e_wh:
+            log.warning("Failed to start extra webhook bot_id=%s: %s", bid, e_wh)
+
+
+async def _ensure_extra_webhooks_job(context: ContextTypes.DEFAULT_TYPE):
+    """Periodically ensure external legacy pollers have not cleared extra bot webhooks."""
+    if not _WEBHOOK_APPS:
+        return
+    secret = get_webhook_secret()
+    for bid, (extra_app, _, _, wh_url) in list(_WEBHOOK_APPS.items()):
+        try:
+            info = await extra_app.bot.get_webhook_info()
+            if (getattr(info, "url", None) or "").rstrip("/") != wh_url.rstrip("/"):
+                log.warning("Re-asserting muted webhook for bot_id=%s (was %r)", bid, getattr(info, "url", None))
+                await extra_app.bot.set_webhook(
+                    url=wh_url,
+                    secret_token=secret,
+                    allowed_updates=Update.ALL_TYPES,
+                    drop_pending_updates=False,
+                )
+        except Exception as e_chk:
+            log.warning("Webhook watchdog notice for bot_id=%s: %s", bid, e_chk)
+
+
 async def _post_init(app: Application):
     install_group_mute_guard(app.bot)
     init_db()
@@ -2827,26 +2991,85 @@ async def _post_init(app: Application):
         log.warning("MongoDB index creation notice: %s", e_idx)
 
     await _preload_known_users()
+    await _configure_scoped_commands(app.bot)
     try:
-        # Private-only command menu: mute command hints inside group chats and default scope
-        await app.bot.delete_my_commands(scope=BotCommandScopeDefault())
-        await app.bot.delete_my_commands(scope=BotCommandScopeAllGroupChats())
-        await app.bot.delete_my_commands(scope=BotCommandScopeAllChatAdministrators())
-        await app.bot.set_my_commands(commands=i18n.BOT_COMMANDS["ar"], scope=BotCommandScopeAllPrivateChats())
-        await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        me = await app.bot.get_me()
+        host_bot_id = me.id
+    except Exception:
+        host_bot_id = None
+    await _start_extra_webhook_apps(host_bot_id)
 
-        # Admin scope: commands strictly for authorized admin IDs (includes /admin and /broadcast)
-        for adm_id in ADMIN_IDS:
-            try:
-                await app.bot.set_my_commands(
-                    commands=i18n.ADMIN_COMMANDS["ar"],
-                    scope=BotCommandScopeChat(chat_id=adm_id)
-                )
-            except Exception as e_adm:
-                log.warning("Could not set admin commands for %s: %s", adm_id, e_adm)
-        log.info("Commands and menu button registered successfully (scoped).")
-    except Exception as e:
-        log.warning("Menu / commands registration notice: %s", e)
+
+async def _post_shutdown(app: Application):
+    for bid, (extra_app, _, _, _) in list(_WEBHOOK_APPS.items()):
+        try:
+            await extra_app.stop()
+            await extra_app.shutdown()
+        except Exception as e_sd:
+            log.warning("Shutdown notice for extra webhook bot_id=%s: %s", bid, e_sd)
+    _WEBHOOK_APPS.clear()
+
+
+def build_application(
+    token: str = None,
+    register_jobs: bool = True,
+    attach_lifecycle: bool = True,
+) -> Application:
+    """Build a group-muted TikTok bot Application for polling or webhook mode."""
+    tok = (token or BOT_TOKEN or os.environ.get("BOT_TOKEN", "")).strip()
+    httpx_req = HTTPXRequest(
+        connection_pool_size=30,
+        pool_timeout=15.0,
+        connect_timeout=5.0,
+        read_timeout=30.0,
+        write_timeout=15.0,
+        http_version="1.1",
+        httpx_kwargs={"verify": False},
+    )
+    get_updates_req = HTTPXRequest(
+        connection_pool_size=4,
+        pool_timeout=15.0,
+        connect_timeout=15.0,
+        read_timeout=45.0,
+        write_timeout=15.0,
+        http_version="1.1",
+        httpx_kwargs={"verify": False},
+    )
+    builder = (
+        ApplicationBuilder()
+        .token(tok)
+        .request(httpx_req)
+        .get_updates_request(get_updates_req)
+        .concurrent_updates(256)
+    )
+    if attach_lifecycle:
+        builder = builder.post_init(_post_init).post_shutdown(_post_shutdown)
+    app: Application = builder.build()
+    install_group_mute_guard(app.bot)
+    app.add_error_handler(global_error_handler)
+    app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("factory", factory_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("admin", admin_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("panel", admin_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("broadcast", broadcast_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("bc", broadcast_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("lang", lang_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("support", support_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("vip", show_vip, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("dev", support_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("invite", show_invite, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("agency", agency_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(ChatJoinRequestHandler(on_join_request))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, router))
+
+    if register_jobs:
+        app.job_queue.run_repeating(monitor_job, interval=180, first=10)
+        app.job_queue.run_repeating(impersonation_job, interval=6 * 3600, first=300)
+        app.job_queue.run_repeating(weekly_report_job, interval=7 * 24 * 3600, first=600)
+        if os.environ.get("EXTRA_WEBHOOK_BOT_TOKENS", "").strip():
+            app.job_queue.run_repeating(_ensure_extra_webhooks_job, interval=120, first=60)
+    return app
 
 
 def main(token: str = None, db_name: str = None):
@@ -2872,54 +3095,7 @@ def main(token: str = None, db_name: str = None):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     init_db(force=True, custom_db_name=db_name)
-    httpx_req = HTTPXRequest(
-        connection_pool_size=30,
-        pool_timeout=15.0,
-        connect_timeout=5.0,
-        read_timeout=30.0,
-        write_timeout=15.0,
-        http_version="1.1",
-        httpx_kwargs={"verify": False},
-    )
-    get_updates_req = HTTPXRequest(
-        connection_pool_size=4,
-        pool_timeout=15.0,
-        connect_timeout=15.0,
-        read_timeout=45.0,
-        write_timeout=15.0,
-        http_version="1.1",
-        httpx_kwargs={"verify": False},
-    )
-    app: Application = (
-        ApplicationBuilder()
-        .token(BOT_TOKEN)
-        .request(httpx_req)
-        .get_updates_request(get_updates_req)
-        .concurrent_updates(256)
-        .post_init(_post_init)
-        .build()
-    )
-    install_group_mute_guard(app.bot)
-    app.add_error_handler(global_error_handler)
-    app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("factory", factory_cmd, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("admin", admin_cmd, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("panel", admin_cmd, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("broadcast", broadcast_cmd, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("bc", broadcast_cmd, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("lang", lang_cmd, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("support", support_cmd, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("vip", show_vip, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("dev", support_cmd, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("invite", show_invite, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("agency", agency_cmd, filters=filters.ChatType.PRIVATE))
-    app.add_handler(ChatJoinRequestHandler(on_join_request))
-    app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, router))
-
-    app.job_queue.run_repeating(monitor_job, interval=180, first=10)
-    app.job_queue.run_repeating(impersonation_job, interval=6 * 3600, first=300)
-    app.job_queue.run_repeating(weekly_report_job, interval=7 * 24 * 3600, first=600)
+    app = build_application(token=BOT_TOKEN, register_jobs=True, attach_lifecycle=True)
 
     log.info("Bot starting (high-concurrency polling)...")
     app.run_polling(
