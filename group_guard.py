@@ -27,12 +27,20 @@ _STRICT_TARGET_ENDPOINTS = frozenset({
     "sendContact",
     "sendPoll",
     "sendDice",
+    "sendPaidMedia",
+    "sendInvoice",
+    "sendGame",
+    "sendChecklist",
+    "sendMessageDraft",
     "sendChatAction",
     "copyMessage",
     "copyMessages",
     "forwardMessage",
     "forwardMessages",
     "setMessageReaction",
+    "pinChatMessage",
+    "unpinChatMessage",
+    "unpinAllChatMessages",
 })
 
 _EDIT_TARGET_ENDPOINTS = frozenset({
@@ -51,6 +59,9 @@ _LIST_RETURN_ENDPOINTS = frozenset({
 _BOOL_RETURN_ENDPOINTS = frozenset({
     "sendChatAction",
     "setMessageReaction",
+    "pinChatMessage",
+    "unpinChatMessage",
+    "unpinAllChatMessages",
 })
 
 
@@ -61,7 +72,11 @@ def is_private_chat(update: Any) -> bool:
         cq = getattr(update, "callback_query", None)
         if cq is not None and getattr(cq, "message", None) is not None:
             chat = getattr(cq.message, "chat", None)
-    return bool(chat is not None and getattr(chat, "type", None) == "private")
+    if chat is None:
+        return False
+    ctype = getattr(chat, "type", None)
+    ctype = getattr(ctype, "value", ctype)
+    return ctype == "private"
 
 
 def is_private_target_chat_id(chat_id: Any) -> bool:
@@ -85,17 +100,19 @@ def _muted_stub_response(endpoint: str) -> Any:
     return None
 
 
-def install_group_mute_guard(bot_instance: Any) -> None:
-    """Intercept outbound Bot._post calls targeting non-private chats."""
-    if bot_instance is None or getattr(bot_instance, "_group_mute_installed", False):
-        return
+_GUARDED_BOT_IDS: set[int] = set()
+_GUARDED_CLASSES: set[type] = set()
 
-    orig_post = getattr(bot_instance, "_post", None)
-    if orig_post is None:
-        return
 
+def _wrap_post_callable(orig_post, *, pass_self: bool):
     @functools.wraps(orig_post)
-    async def guarded_post(endpoint: str, data: dict | None = None, *args, **kwargs):
+    async def guarded_post(*args, **kwargs):
+        if pass_self:
+            rest = args[1:]
+        else:
+            rest = args
+        endpoint = rest[0] if rest else kwargs.get("endpoint", "")
+        data = rest[1] if len(rest) > 1 else kwargs.get("data")
         payload = data or {}
         if endpoint in _STRICT_TARGET_ENDPOINTS:
             target = payload.get("chat_id")
@@ -108,7 +125,43 @@ def install_group_mute_guard(bot_instance: Any) -> None:
                 if not is_private_target_chat_id(target):
                     log.info("Muted outbound %s to non-private chat_id=%s", endpoint, target)
                     return _muted_stub_response(endpoint)
-        return await orig_post(endpoint, data=data, *args, **kwargs)
+        return await orig_post(*args, **kwargs)
 
-    setattr(bot_instance, "_post", guarded_post)
-    setattr(bot_instance, "_group_mute_installed", True)
+    return guarded_post
+
+
+def install_group_mute_guard(bot_instance: Any) -> None:
+    """Intercept outbound Bot._post calls targeting non-private chats across PTB versions."""
+    if bot_instance is None or getattr(bot_instance, "_group_mute_installed", False):
+        return
+    if id(bot_instance) in _GUARDED_BOT_IDS:
+        return
+
+    orig_post = getattr(bot_instance, "_post", None)
+    if orig_post is None:
+        return
+
+    cls = type(bot_instance)
+    is_slotted = any("__slots__" in c.__dict__ for c in cls.__mro__)
+    if not is_slotted or "_post" in getattr(cls, "__slots__", ()):
+        try:
+            setattr(bot_instance, "_post", _wrap_post_callable(orig_post, pass_self=False))
+            try:
+                setattr(bot_instance, "_group_mute_installed", True)
+            except AttributeError:
+                pass
+            _GUARDED_BOT_IDS.add(id(bot_instance))
+            return
+        except AttributeError:
+            pass
+
+    owner_cls = cls
+    for mro_cls in cls.__mro__:
+        if "_post" in mro_cls.__dict__:
+            owner_cls = mro_cls
+            break
+    if owner_cls not in _GUARDED_CLASSES:
+        cls_orig_post = owner_cls.__dict__["_post"]
+        setattr(owner_cls, "_post", _wrap_post_callable(cls_orig_post, pass_self=True))
+        _GUARDED_CLASSES.add(owner_cls)
+    _GUARDED_BOT_IDS.add(id(bot_instance))

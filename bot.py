@@ -23,6 +23,7 @@ import hmac
 import secrets
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -47,10 +48,12 @@ from telegram.error import RetryAfter, TimedOut, NetworkError, Conflict
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    ApplicationHandlerStop,
     CommandHandler,
     CallbackQueryHandler,
     MessageHandler,
     ChatJoinRequestHandler,
+    TypeHandler,
     ContextTypes,
     filters,
 )
@@ -489,9 +492,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Automatically approve chat join requests instantly and welcome the user in their language."""
+    """Automatically approve channel join requests only; stay completely silent in groups/supergroups."""
     req = update.chat_join_request
     if not req:
+        return
+    chat = getattr(req, "chat", None)
+    ctype = getattr(getattr(chat, "type", None), "value", getattr(chat, "type", None))
+    if ctype != "channel":
+        log.info(
+            "🔇 Muted non-channel join request in chat=%s type=%s",
+            getattr(chat, "id", None),
+            ctype,
+        )
         return
     try:
         await req.approve()
@@ -2841,34 +2853,77 @@ def get_webhook_secret() -> str:
     return _RUNTIME_WEBHOOK_SECRET
 
 
+def _payload_chat_is_non_private(obj: dict) -> bool:
+    chat = obj.get("chat") if isinstance(obj, dict) else None
+    if not isinstance(chat, dict):
+        return False
+    ctype = chat.get("type")
+    if ctype and ctype != "private":
+        return True
+    cid = chat.get("id")
+    return cid is not None and not is_private_target_chat_id(cid)
+
+
+def _is_channel_join_request(update: Any) -> bool:
+    cjr = getattr(update, "chat_join_request", None)
+    if cjr is None:
+        return False
+    chat = getattr(cjr, "chat", None)
+    ctype = getattr(getattr(chat, "type", None), "value", getattr(chat, "type", None))
+    return ctype == "channel"
+
+
 def is_non_private_webhook_payload(payload: dict) -> bool:
-    """Return True if a raw Telegram webhook update payload targets a non-private chat."""
+    """Return True if a raw Telegram webhook update payload targets a non-private chat (excluding channel join requests)."""
     if not isinstance(payload, dict):
         return False
     for key in _NON_PRIVATE_CHAT_FIELDS:
-        obj = payload.get(key)
-        if isinstance(obj, dict):
-            chat = obj.get("chat")
-            if isinstance(chat, dict):
-                ctype = chat.get("type")
-                if ctype and ctype != "private":
-                    return True
-                cid = chat.get("id")
-                if cid is not None and not is_private_target_chat_id(cid):
-                    return True
+        if _payload_chat_is_non_private(payload.get(key)):
+            return True
     cb = payload.get("callback_query")
-    if isinstance(cb, dict):
-        cb_msg = cb.get("message")
-        if isinstance(cb_msg, dict):
-            chat = cb_msg.get("chat")
-            if isinstance(chat, dict):
-                ctype = chat.get("type")
-                if ctype and ctype != "private":
-                    return True
-                cid = chat.get("id")
-                if cid is not None and not is_private_target_chat_id(cid):
-                    return True
+    if isinstance(cb, dict) and _payload_chat_is_non_private(cb.get("message")):
+        return True
+    cjr = payload.get("chat_join_request")
+    if isinstance(cjr, dict):
+        chat = cjr.get("chat")
+        ctype = chat.get("type") if isinstance(chat, dict) else None
+        if ctype != "channel":
+            return True
+    iq = payload.get("inline_query")
+    if isinstance(iq, dict):
+        iq_ctype = iq.get("chat_type")
+        if iq_ctype and iq_ctype != "sender":
+            return True
     return False
+
+
+async def block_non_private_updates(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Root dispatcher gatekeeper: mute all non-private / group events (joins, leaves, messages, callbacks)."""
+    if update is None:
+        raise ApplicationHandlerStop()
+    if getattr(update, "chat_join_request", None) is not None:
+        if _is_channel_join_request(update):
+            return
+        chat = getattr(update.chat_join_request, "chat", None)
+        log.info(
+            "🔇 Muted non-channel join request in chat=%s type=%s",
+            getattr(chat, "id", None),
+            getattr(chat, "type", None),
+        )
+        raise ApplicationHandlerStop()
+    if not is_private_chat(update):
+        chat = getattr(update, "effective_chat", None)
+        log.info(
+            "🔇 Muted non-private update in chat=%s type=%s",
+            getattr(chat, "id", None),
+            getattr(chat, "type", None),
+        )
+        raise ApplicationHandlerStop()
+    msg = getattr(update, "message", None)
+    if msg is not None and (getattr(msg, "new_chat_members", None) or getattr(msg, "left_chat_member", None)):
+        raise ApplicationHandlerStop()
+    if msg is None and getattr(update, "callback_query", None) is None:
+        raise ApplicationHandlerStop()
 
 
 async def _safe_process_webhook_update(target_app: Application, payload: dict):
@@ -2876,7 +2931,10 @@ async def _safe_process_webhook_update(target_app: Application, payload: dict):
         upd = Update.de_json(payload, target_app.bot)
         if not upd:
             return
-        if upd.chat_join_request is None and not is_private_chat(upd):
+        if upd.chat_join_request is not None:
+            if not _is_channel_join_request(upd):
+                return
+        elif not is_private_chat(upd):
             return
         await target_app.process_update(upd)
     except Exception as e:
@@ -3047,6 +3105,7 @@ def build_application(
     app: Application = builder.build()
     install_group_mute_guard(app.bot)
     app.add_error_handler(global_error_handler)
+    app.add_handler(TypeHandler(Update, block_non_private_updates), group=-1)
     app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("factory", factory_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("admin", admin_cmd, filters=filters.ChatType.PRIVATE))

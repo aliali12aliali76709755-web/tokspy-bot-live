@@ -16,14 +16,20 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     BotCommand,
+    BotCommandScopeDefault,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllChatAdministrators,
+    BotCommandScopeAllPrivateChats,
 )
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    ApplicationHandlerStop,
     CommandHandler,
     CallbackQueryHandler,
     MessageHandler,
+    TypeHandler,
     ContextTypes,
     filters,
 )
@@ -607,15 +613,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ------------------------- Factory Bot Builder ------------------------- #
 
 async def _post_init_factory(app: Application):
-    try:
-        await app.bot.set_my_commands([
-            BotCommand("start", "لوحة تحكم المصنع"),
-            BotCommand("admin", "إدارة البوتات والسيرفر"),
-            BotCommand("panel", "لوحة القيادة"),
-            BotCommand("cancel", "إلغاء العملية الحالية"),
-        ])
-    except Exception as e:
-        log.warning("Could not register factory bot commands: %s", e)
+    install_group_mute_guard(app.bot)
+    await _set_factory_commands(app.bot)
 
 
 from telegram.error import Conflict, NetworkError, TimedOut
@@ -632,6 +631,14 @@ async def factory_error_handler(update: object, context: ContextTypes.DEFAULT_TY
         log.error("Unhandled exception in factory bot: %s", err, exc_info=err)
 
 
+async def block_non_private_factory_updates(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Stop all non-private updates in factory bot dispatcher before any handler runs."""
+    if update is None or not is_private_chat(update):
+        raise ApplicationHandlerStop()
+    if update.message is None and update.callback_query is None:
+        raise ApplicationHandlerStop()
+
+
 def create_factory_application(token: str) -> Application:
     """Build and configure the Telegram Application for the Factory Bot."""
     app = (
@@ -644,6 +651,7 @@ def create_factory_application(token: str) -> Application:
     install_group_mute_guard(app.bot)
 
     app.add_error_handler(factory_error_handler)
+    app.add_handler(TypeHandler(Update, block_non_private_factory_updates), group=-1)
     app.add_handler(CommandHandler("start", start_handler, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("admin", start_handler, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("panel", start_handler, filters=filters.ChatType.PRIVATE))
@@ -655,11 +663,16 @@ def create_factory_application(token: str) -> Application:
 
 
 async def _set_factory_commands(bot):
+    commands = [
+        BotCommand("start", "لوحة تحكم المصنع"),
+        BotCommand("admin", "إدارة البوتات والسيرفر"),
+        BotCommand("panel", "لوحة القيادة"),
+        BotCommand("cancel", "إلغاء العملية الحالية"),
+    ]
     try:
-        await bot.set_my_commands([
-            BotCommand("start", "لوحة تحكم المصنع"),
-            BotCommand("admin", "إدارة البوتات والسيرفر"),
-            BotCommand("cancel", "إلغاء العملية الحالية"),
-        ])
+        await bot.delete_my_commands(scope=BotCommandScopeDefault())
+        await bot.delete_my_commands(scope=BotCommandScopeAllGroupChats())
+        await bot.delete_my_commands(scope=BotCommandScopeAllChatAdministrators())
+        await bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
     except Exception as e:
         log.warning("Could not register factory bot commands: %s", e)
