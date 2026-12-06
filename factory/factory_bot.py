@@ -64,6 +64,7 @@ from factory.monitoring import (
     get_process_metrics,
     format_uptime,
 )
+from group_guard import is_private_chat, install_group_mute_guard
 
 log = logging.getLogger("factory.bot")
 
@@ -144,6 +145,8 @@ def build_dashboard_keyboard() -> InlineKeyboardMarkup:
 
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Factory admin entry point."""
+    if not is_private_chat(update):
+        return
     user = update.effective_user
     if not user or not is_admin(user.id):
         await update.effective_message.reply_text(
@@ -163,6 +166,8 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Cancel current operation."""
+    if not is_private_chat(update):
+        return
     user = update.effective_user
     if not user or not is_admin(user.id):
         return
@@ -174,6 +179,8 @@ async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles text messages, mainly the Bot Token submission wizard."""
+    if not is_private_chat(update):
+        return
     user = update.effective_user
     msg = update.effective_message
     if not user or not is_admin(user.id) or not msg or not msg.text:
@@ -272,6 +279,8 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ------------------------- Callback Query Router ------------------------- #
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     query = update.callback_query
     user = update.effective_user
     if not query or not user or not is_admin(user.id):
@@ -632,14 +641,15 @@ def create_factory_application(token: str) -> Application:
         .post_init(_post_init_factory)
         .build()
     )
+    install_group_mute_guard(app.bot)
 
     app.add_error_handler(factory_error_handler)
-    app.add_handler(CommandHandler("start", start_handler))
-    app.add_handler(CommandHandler("admin", start_handler))
-    app.add_handler(CommandHandler("panel", start_handler))
-    app.add_handler(CommandHandler("cancel", cancel_handler))
+    app.add_handler(CommandHandler("start", start_handler, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("admin", start_handler, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("panel", start_handler, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("cancel", cancel_handler, filters=filters.ChatType.PRIVATE))
     app.add_handler(CallbackQueryHandler(callback_router))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message_router))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, message_router))
 
     return app
 

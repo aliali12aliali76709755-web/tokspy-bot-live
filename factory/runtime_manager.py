@@ -26,6 +26,16 @@ log = logging.getLogger("factory.runtime")
 ACTIVE_PROCESSES: Dict[int, subprocess.Popen] = {}
 
 
+def _get_master_bot_id() -> Optional[int]:
+    """Return the primary BOT_TOKEN bot ID running directly in this host process."""
+    tok = os.environ.get("BOT_TOKEN", "").strip()
+    if ":" in tok:
+        prefix = tok.split(":", 1)[0].strip()
+        if prefix.isdigit():
+            return int(prefix)
+    return None
+
+
 def is_pid_alive(pid: Optional[int]) -> bool:
     """Check whether a given PID is currently alive and running."""
     if not pid:
@@ -64,6 +74,9 @@ def is_instance_running(bot_id: int) -> bool:
 
 def start_instance(bot_id: int) -> Tuple[bool, str]:
     """Start a child bot instance in an independent background process."""
+    master_id = _get_master_bot_id()
+    if master_id and int(bot_id) == master_id:
+        return False, "هذا البوت يعمل بالفعل كبوت رئيسي على الخادم"
     if is_instance_running(bot_id):
         return True, "البوت قيد التشغيل بالفعل"
 
@@ -187,10 +200,14 @@ def read_instance_logs(bot_id: int, max_lines: int = 30) -> str:
 def restore_active_instances() -> int:
     """Auto-restore all bots that were marked active/running on server startup."""
     log.info("Checking for registered bots to restore on startup...")
+    master_id = _get_master_bot_id()
     bots = sync_get_all_bots()
     restored_count = 0
     for bot in bots:
         bot_id = bot.get("bot_id")
+        if master_id and bot_id == master_id:
+            log.info("Skipping child auto-restore for bot_id=%s (already running as host master).", bot_id)
+            continue
         should_run = bot.get("status") == "running" or bot.get("auto_restart", True)
         if should_run and bot_id:
             log.info("Auto-restoring bot instance: %s (@%s)", bot.get("name"), bot.get("username"))
@@ -205,10 +222,13 @@ def restore_active_instances() -> int:
 
 def watchdog_cycle() -> List[int]:
     """Verify health of all running bots and auto-recover any crashed instances."""
+    master_id = _get_master_bot_id()
     bots = sync_get_all_bots()
     recovered = []
     for bot in bots:
         bot_id = bot.get("bot_id")
+        if master_id and bot_id == master_id:
+            continue
         status = bot.get("status")
         auto_restart = bot.get("auto_restart", True)
 

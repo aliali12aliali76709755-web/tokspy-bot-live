@@ -80,14 +80,14 @@ app.include_router(api_router)
 
 
 # --- Authentication Dependency for Debug Endpoints ---
-ADMIN_KEY = os.environ.get("ADMIN_KEY") or os.environ.get("ADMIN_PASSWORD", "76891796")
+ADMIN_KEY = os.environ.get("ADMIN_KEY") or os.environ.get("ADMIN_PASSWORD", "")
 
 def verify_admin_key(
     x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
     key: Optional[str] = Query(None, alias="key")
 ):
     provided = x_admin_key or key
-    if not provided or provided != ADMIN_KEY:
+    if not ADMIN_KEY or not provided or provided != ADMIN_KEY:
         raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing admin key")
     return True
 

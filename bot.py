@@ -34,6 +34,8 @@ from telegram import (
     BotCommand,
     MenuButtonCommands,
     BotCommandScopeDefault,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeAllGroupChats,
     BotCommandScopeChat,
 )
 from telegram.constants import ParseMode
@@ -54,6 +56,7 @@ import tiktok_service as tk
 import formatting as F
 import reports as R
 import i18n
+from group_guard import is_private_chat, is_private_target_chat_id, install_group_mute_guard
 
 ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
@@ -127,6 +130,8 @@ def get_user_save_sem():
     return USER_SAVE_SEM
 
 async def _save_user_background(tid: int, tg_user):
+    if not is_private_target_chat_id(tid):
+        return
     async with get_user_save_sem():
         try:
             await db.users.update_one(
@@ -184,6 +189,8 @@ async def _handle_referral(tid: int, arg: str, bot_instance):
 
 async def _touch_user_activity(tid: int):
     """Throttle activity updates in memory and write to DB at most once per 5 minutes per user."""
+    if not is_private_target_chat_id(tid):
+        return
     t_now = time.time()
     _ACTIVITY_PENDING_COUNTS[tid] = _ACTIVITY_PENDING_COUNTS.get(tid, 0) + 1
     if t_now - _ACTIVITY_CACHE.get(tid, 0.0) < 300:
@@ -425,6 +432,8 @@ async def get_effective_lang(context: ContextTypes.DEFAULT_TYPE, user) -> str:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     user = update.effective_user
     if not user:
         return
@@ -485,6 +494,8 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await req.approve()
         log.info("Auto-approved join request: user %s in chat %s", req.user_chat_id, req.chat.id)
         tid = req.user_chat_id
+        if not is_private_target_chat_id(tid):
+            return
         if tid not in KNOWN_USERS:
             KNOWN_USERS.add(tid)
             asyncio.create_task(_save_user_background(tid, req.from_user))
@@ -526,6 +537,8 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     if not await ensure_subscribed(update, context):
         return
     user = update.effective_user
@@ -551,6 +564,8 @@ async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     if not await ensure_subscribed(update, context):
         return
     user = update.effective_user
@@ -575,6 +590,8 @@ async def dev_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ------------------------- core: show profile -------------------------
 async def show_profile(update: Update, context: ContextTypes.DEFAULT_TYPE, username: str, edit=False):
+    if not is_private_chat(update):
+        return
     tid = update.effective_user.id
     await check_free_quota(tid)
     msg = update.callback_query.message if edit else update.message
@@ -595,6 +612,8 @@ async def show_profile(update: Update, context: ContextTypes.DEFAULT_TYPE, usern
 
 
 async def do_download(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str):
+    if not is_private_chat(update):
+        return
     tid = update.effective_user.id
     asyncio.create_task(_touch_user_activity(tid))
     wait = await update.effective_message.reply_text("⏳ جاري تحميل الفيديو بدون علامة مائية...")
@@ -839,8 +858,10 @@ async def do_download(update: Update, context: ContextTypes.DEFAULT_TYPE, url: s
 
 # ------------------------- text router -------------------------
 async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     msg = update.effective_message
-    if not msg:
+    if not msg or not update.effective_user:
         return
     text = (msg.text or msg.caption or "").strip()
     tid = update.effective_user.id
@@ -990,6 +1011,8 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ------------------------- Notice -------------------------
 async def show_notice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     txt = (
         "⚠️ <b>تنبيه هام حول الخدمة وأداء البوت</b>\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
@@ -1008,6 +1031,8 @@ async def show_notice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ------------------------- Free Service Info -------------------------
 async def show_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     if not await ensure_subscribed(update, context):
         return
     txt = (
@@ -1032,6 +1057,8 @@ async def show_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ------------------------- monitors -------------------------
 async def my_monitors(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     tid = update.effective_user.id
     mons = await db.monitors.find({"telegram_id": tid}).to_list(100)
     if not mons:
@@ -1058,7 +1085,11 @@ async def my_monitors(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ------------------------- callbacks -------------------------
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     q = update.callback_query
+    if not q or not q.from_user:
+        return
     await q.answer()
     tid = q.from_user.id
     asyncio.create_task(_touch_user_activity(tid))
@@ -1720,6 +1751,8 @@ async def impersonation_scan(q, context, uid):
 
 # ------------------------- invite / referral -------------------------
 async def show_invite(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     if not await ensure_subscribed(update, context):
         return
     tid = update.effective_user.id
@@ -1743,6 +1776,8 @@ async def show_invite(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ------------------------- agency dashboard -------------------------
 async def agency_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     if not await ensure_subscribed(update, context):
         return
     tid = update.effective_user.id
@@ -1766,6 +1801,8 @@ async def agency_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def agency_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     if not await ensure_subscribed(update, context):
         return
     tid = update.effective_user.id
@@ -2007,7 +2044,8 @@ async def _send_media(context, chat_id, uid, m, kind):
 
 async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
     uid = m.get("uniqueId") or m.get("unique_id")
-    if not uid:
+    chat = m.get("telegram_id")
+    if not uid or not is_private_target_chat_id(chat):
         return
     p = await tk.fetch_profile(uid)
     if not p:
@@ -2016,7 +2054,6 @@ async def _process_single_monitor(context: ContextTypes.DEFAULT_TYPE, m: dict):
     last = m.get("last") or {}
     cur = _track(p)
     alerts = []
-    chat = m["telegram_id"]
 
     # Multi-cycle confirmation dict to eliminate 100% of provider bounce & false positives
     pending = m.get("pending_changes") or {}
@@ -2313,6 +2350,8 @@ async def ensure_subscribed(
     context: ContextTypes.DEFAULT_TYPE,
     is_checksub: bool = False,
 ) -> bool:
+    if not is_private_chat(update) or not update.effective_user:
+        return False
     tid = update.effective_user.id
     if is_admin(tid):
         return True
@@ -2508,6 +2547,8 @@ async def admin_stats_text() -> str:
 
 
 async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     tid = update.effective_user.id
     target = update.callback_query.message if update.callback_query else update.message
     if not is_admin(tid):
@@ -2516,6 +2557,8 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def admin_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     tid = update.effective_user.id
     if not is_admin(tid):
         return
@@ -2532,7 +2575,7 @@ async def _broadcast_worker(bot, admin_chat_id: int, status_msg_id: int, source_
 
     for i, u in enumerate(users):
         t_user = u.get("telegram_id")
-        if not t_user:
+        if not is_private_target_chat_id(t_user):
             continue
         try:
             if source_chat_id and source_msg_id:
@@ -2616,6 +2659,8 @@ async def _do_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     tid = update.effective_user.id
     if not is_admin(tid):
         return
@@ -2629,6 +2674,8 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def factory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     tid = update.effective_user.id
     if not is_admin(tid):
         return
@@ -2637,6 +2684,8 @@ async def factory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
     tid = update.effective_user.id
     if not is_admin(tid):
         return
@@ -2745,6 +2794,8 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
         log.error("Unhandled exception: %s", err, exc_info=err)
 
     if isinstance(update, Update):
+        if not is_private_chat(update):
+            return
         if update.callback_query:
             try:
                 await update.callback_query.answer("⚠️ حدث خطأ مؤقت، يرجى إعادة المحاولة.", show_alert=False)
@@ -2758,6 +2809,7 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
 
 
 async def _post_init(app: Application):
+    install_group_mute_guard(app.bot)
     init_db()
     try:
         await asyncio.gather(
@@ -2775,8 +2827,9 @@ async def _post_init(app: Application):
 
     await _preload_known_users()
     try:
-        # Default scope: commands for all general users (NO /admin)
-        await app.bot.set_my_commands(commands=i18n.BOT_COMMANDS["ar"], scope=BotCommandScopeDefault())
+        # Private-only command menu: mute command hints inside group chats
+        await app.bot.delete_my_commands(scope=BotCommandScopeAllGroupChats())
+        await app.bot.set_my_commands(commands=i18n.BOT_COMMANDS["ar"], scope=BotCommandScopeAllPrivateChats())
         await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
 
         # Admin scope: commands strictly for authorized admin IDs (includes /admin and /broadcast)
@@ -2843,22 +2896,23 @@ def main(token: str = None, db_name: str = None):
         .post_init(_post_init)
         .build()
     )
+    install_group_mute_guard(app.bot)
     app.add_error_handler(global_error_handler)
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("factory", factory_cmd))
-    app.add_handler(CommandHandler("admin", admin_cmd))
-    app.add_handler(CommandHandler("panel", admin_cmd))
-    app.add_handler(CommandHandler("broadcast", broadcast_cmd))
-    app.add_handler(CommandHandler("bc", broadcast_cmd))
-    app.add_handler(CommandHandler("lang", lang_cmd))
-    app.add_handler(CommandHandler("support", support_cmd))
-    app.add_handler(CommandHandler("vip", show_vip))
-    app.add_handler(CommandHandler("dev", support_cmd))
-    app.add_handler(CommandHandler("invite", show_invite))
-    app.add_handler(CommandHandler("agency", agency_cmd))
+    app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("factory", factory_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("admin", admin_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("panel", admin_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("broadcast", broadcast_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("bc", broadcast_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("lang", lang_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("support", support_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("vip", show_vip, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("dev", support_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("invite", show_invite, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("agency", agency_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(ChatJoinRequestHandler(on_join_request))
     app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(~filters.COMMAND, router))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, router))
 
     app.job_queue.run_repeating(monitor_job, interval=180, first=10)
     app.job_queue.run_repeating(impersonation_job, interval=6 * 3600, first=300)

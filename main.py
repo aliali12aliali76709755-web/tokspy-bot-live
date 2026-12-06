@@ -61,20 +61,29 @@ class BufferHandler(logging.Handler):
     def emit(self, record):
         try:
             msg = self.format(record)
+            msg = re.sub(r'bot\d+:[A-Za-z0-9_-]+', 'bot[REDACTED]', msg)
+            msg = re.sub(r'mongodb(?:\+srv)?://[^@]+@', 'mongodb://[REDACTED]@', msg)
             LOG_BUFFER.append(msg)
         except Exception:
             pass
 
 root_logger = logging.getLogger()
 root_logger.setLevel(logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 buf_handler = BufferHandler()
 fmt = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 buf_handler.setFormatter(fmt)
 root_logger.addHandler(buf_handler)
 
-file_handler = logging.FileHandler("bot_run.log", encoding="utf-8")
+from logging.handlers import RotatingFileHandler
+file_handler = RotatingFileHandler("bot_run.log", maxBytes=2 * 1024 * 1024, backupCount=1, encoding="utf-8")
 file_handler.setFormatter(fmt)
 root_logger.addHandler(file_handler)
+
+stream_handler = logging.StreamHandler(sys.stdout)
+stream_handler.setFormatter(fmt)
+root_logger.addHandler(stream_handler)
 
 import bot
 import tiktok_service as tk
@@ -181,8 +190,27 @@ class HealthHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
 
         qs = urllib.parse.parse_qs(parsed.query)
-        admin_key = os.environ.get("ADMIN_KEY") or os.environ.get("ADMIN_PASSWORD", "76891796")
+        admin_key = os.environ.get("ADMIN_KEY") or os.environ.get("ADMIN_PASSWORD", "")
         provided_key = qs.get("key", [None])[0] or self.headers.get("X-Admin-Key")
+        is_auth = bool(admin_key and provided_key == admin_key)
+
+        if parsed.path in (
+            "/logs",
+            "/wisp_renew",
+            "/factory/stats",
+            "/debug_universal",
+            "/debug_profile",
+            "/debug_stories",
+            "/debug_dl",
+            "/stats",
+            "/api/stats",
+        ):
+            if not is_auth:
+                self.send_response(403)
+                self.send_header('Content-type', 'text/plain; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(b"403 Forbidden: Access Denied.")
+                return
 
         if parsed.path == "/click":
             ref = qs.get("ref", ["direct"])[0]
@@ -192,12 +220,6 @@ class HealthHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/logs":
-            if provided_key != admin_key:
-                self.send_response(401)
-                self.send_header('Content-type', 'text/plain; charset=utf-8')
-                self.end_headers()
-                self.wfile.write(b"Unauthorized: Missing or invalid key")
-                return
             logs_text = "\n".join(LOG_BUFFER)
             payload = logs_text.encode('utf-8')
             self.send_response(200)
@@ -208,12 +230,6 @@ class HealthHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/wisp_renew":
-            if provided_key != admin_key:
-                self.send_response(401)
-                self.send_header('Content-type', 'text/plain; charset=utf-8')
-                self.end_headers()
-                self.wfile.write(b"Unauthorized: Missing or invalid key")
-                return
             cookie = os.environ.get("WISP_COOKIE", "")
             if not cookie:
                 self.send_response(400)
@@ -477,7 +493,7 @@ def keep_alive():
     """Ping both public Render URL and local HTTP health check every 180s to prevent spin-down."""
     port = int(os.environ.get("PORT", "11648"))
     local_url = f"http://127.0.0.1:{port}/health"
-    ext_url = os.environ.get("RENDER_EXTERNAL_URL") or "https://tokspy-telegram-bot-ov5o.onrender.com"
+    ext_url = os.environ.get("RENDER_EXTERNAL_URL") or "https://tokspy-bot-server-bi29.onrender.com"
     health_url = ext_url.rstrip("/") + "/health"
 
     time.sleep(15)
