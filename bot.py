@@ -36,6 +36,7 @@ from telegram import (
     BotCommandScopeDefault,
     BotCommandScopeAllPrivateChats,
     BotCommandScopeAllGroupChats,
+    BotCommandScopeAllChatAdministrators,
     BotCommandScopeChat,
 )
 from telegram.constants import ParseMode
@@ -2827,8 +2828,10 @@ async def _post_init(app: Application):
 
     await _preload_known_users()
     try:
-        # Private-only command menu: mute command hints inside group chats
+        # Private-only command menu: mute command hints inside group chats and default scope
+        await app.bot.delete_my_commands(scope=BotCommandScopeDefault())
         await app.bot.delete_my_commands(scope=BotCommandScopeAllGroupChats())
+        await app.bot.delete_my_commands(scope=BotCommandScopeAllChatAdministrators())
         await app.bot.set_my_commands(commands=i18n.BOT_COMMANDS["ar"], scope=BotCommandScopeAllPrivateChats())
         await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
 
